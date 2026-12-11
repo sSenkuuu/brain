@@ -507,6 +507,6 @@ command = "bin/box originals-count days=7 until=yesterday log"
 # a missed slot waits for the next one, and the queue is due-based, so a
 # late run still sends only what is due.
 [jobs.post-queue-drain]
-schedule = "*/15 * * * *"
+schedule = "7-59/15 * * * *"
 tz = "UTC"
 command = "bin/box post-queue drain"
