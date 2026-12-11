@@ -1,0 +1,472 @@
+"""Tests for home/tools/post-queue/run.py `drain` and `pause-status`
+(issue #1336).
+
+The tool is loaded from source, never imported as a module: its folder name
+has a dash. Every test runs the real command entry point against a queue in
+a temporary directory, with an explicit --now so no test depends on the
+clock. The broker is stood in for: `post_queue._call_do` is replaced with a
+fake that answers with scripted broker JSON and records its calls, so no
+test reaches `$TEENY_CLI`.
+"""
+from __future__ import annotations
+
+import contextlib
+import datetime
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+TOOL = REPO / "home" / "tools" / "post-queue" / "run.py"
+BRAIN = REPO / "brain"
+
+sys.path.insert(0, str(REPO / "bin" / "lib"))
+
+import cron_policy  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("post_queue", TOOL)
+post_queue = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(post_queue)
+
+T0 = "2026-12-03T06:00:00Z"
+T1 = "2026-12-03T07:00:00Z"
+T2 = "2026-12-03T12:00:00Z"
+PAST = "2026-12-03T05:00:00Z"
+
+MIND_LINE = ('A staged X post goes into post-queue with add; I never arm a wake to retry it. '
+             'While work/x-pause.json says "paused": true, I do not try, search or schedule '
+             'anything on X: the post-queue drain sends it.')
+
+
+def epoch(iso):
+    return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def ok_answer(post_id="987654321"):
+    return 0, {"status": "ok", "exit": 0,
+               "result": {"ok": True, "id": post_id, "kind": "post", "text": "hello"}}
+
+
+def refused_answer(rule, **detail):
+    result = {"ok": False, "refused": rule, "rule": rule}
+    result.update(detail)
+    return 2, {"status": "refused", "exit": 2, "result": result, "reason": rule}
+
+
+class FakeDo:
+    """A stand-in for the broker: scripted answers, and every call kept."""
+
+    def __init__(self, answers):
+        self.calls = []
+        self.answers = list(answers)
+
+    def __call__(self, cli, body, timeout=None):
+        self.calls.append(body)
+        if not self.answers:
+            raise AssertionError("drain made a do call it should not have made")
+        item = self.answers.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if len(item) == 3 and item[2] == "raw":
+            return item[0], item[1]
+        code, answer = item
+        return code, json.dumps(answer)
+
+
+class DrainTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.home = base / "home"
+        (self.home / "notes").mkdir(parents=True)
+        self.queue = str(base / "post-queue.jsonl")
+        self.pause_file = str(base / "x-pause.json")
+        self.lock_file = str(base / "drain.lock")
+        self._saved_env = {}
+        for name, value in (("POST_QUEUE_HOME", str(self.home)),
+                            ("POST_QUEUE_PAUSE_FILE", self.pause_file),
+                            ("POST_QUEUE_DRAIN_LOCK", self.lock_file)):
+            self._saved_env[name] = os.environ.get(name)
+            os.environ[name] = value
+        self._saved_env["TEENY_CLI"] = os.environ.pop("TEENY_CLI", None)
+        self._old_call_do = post_queue._call_do
+
+    def tearDown(self):
+        post_queue._call_do = self._old_call_do
+        for name, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        self.tmp.cleanup()
+
+    def run_tool(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = post_queue.main(["--queue", self.queue, *argv])
+        text = out.getvalue()
+        return code, json.loads(text) if text.strip() else None, err.getvalue()
+
+    def run_drain(self, fake, now=T1):
+        post_queue._call_do = fake
+        return self.run_tool("drain", "--now", now)
+
+    def write_draft(self, name, text="hello world"):
+        (self.home / "notes" / name).write_text(text + "\n", encoding="utf-8")
+        return f"notes/{name}"
+
+    def add(self, ref, priority="0", now=T0, kind=None):
+        argv = ["add", ref, priority]
+        if kind is not None:
+            argv += ["--kind", kind]
+        argv += ["--now", now]
+        code, data, _ = self.run_tool(*argv)
+        self.assertEqual(code, 0, data)
+        return data["entry"]
+
+    def write_pause(self, state):
+        Path(self.pause_file).write_text(json.dumps(state), encoding="utf-8")
+
+    def read_pause(self):
+        return json.loads(Path(self.pause_file).read_text(encoding="utf-8"))
+
+    def entries(self):
+        return post_queue.load_queue(self.queue)
+
+    # --- the pause -----------------------------------------------------------
+
+    def test_paused_skip_makes_no_do_call(self):
+        entry = self.add(self.write_draft("draft.md"))
+        self.write_pause({"paused": True, "next_try": epoch(T2),
+                          "seen_at": epoch(T1), "rule": "x_paused",
+                          "source": "refusal"})
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data, {"left": 1, "next_try": epoch(T2), "ok": True,
+                                "paused": True, "refused": None, "sent": 0,
+                                "skipped": "x_paused"})
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.entries()[0]["status"], "queued")
+        self.assertEqual(self.read_pause()["next_try"], epoch(T2))
+
+    def test_x_paused_refusal_writes_the_refusals_next_try(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([refused_answer("x_paused", status=402, next_at=T2,
+                                      wait_seconds=18000.0)])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(data["refused"], "x_paused")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T2))
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(self.entries()[0]["status"], "queued")
+        pause = self.read_pause()
+        self.assertEqual(pause, {"next_try": epoch(T2), "paused": True,
+                                 "rule": "x_paused", "seen_at": epoch(T1),
+                                 "source": "refusal"})
+
+    def test_success_after_a_pause_sends_and_clears_it(self):
+        entry = self.add(self.write_draft("draft.md"))
+        self.write_pause({"paused": True, "next_try": epoch(T0),
+                          "seen_at": epoch(T0), "rule": "x_paused",
+                          "source": "refusal"})
+        fake = FakeDo([ok_answer()])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 1)
+        self.assertFalse(data["paused"])
+        self.assertIsNone(data["next_try"])
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "sent")
+        self.assertEqual(stored["events"][-1]["result"], "posted")
+        pause = self.read_pause()
+        self.assertFalse(pause["paused"])
+        self.assertIsNone(pause["next_try"])
+        self.assertIsNone(pause["rule"])
+        self.assertIsNone(pause["source"])
+
+    def test_x_paused_refusal_without_a_usable_next_try_uses_one_interval(self):
+        # No next-try, a non-numeric one, or one in the past: now + 900,
+        # with source `interval`.
+        cases = [
+            {},
+            {"next_at": "not-a-time"},
+            {"next_at": PAST},
+            {"next_at": epoch(PAST)},
+        ]
+        for detail in cases:
+            with self.subTest(detail=detail):
+                entry = self.add(self.write_draft("draft.md"))
+                fake = FakeDo([refused_answer("x_paused", status=402, **detail)])
+                code, data, err = self.run_drain(fake)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(data["refused"], "x_paused")
+                self.assertEqual(data["next_try"], epoch(T1) + 900)
+                pause = self.read_pause()
+                self.assertEqual(pause["next_try"], epoch(T1) + 900)
+                self.assertEqual(pause["source"], "interval")
+                self.assertEqual(self.entries()[0]["status"], "queued")
+                Path(self.queue).unlink()
+                Path(self.pause_file).unlink()
+
+    # --- one post, and the entry's fate --------------------------------------
+
+    def test_one_drain_sends_at_most_one_post(self):
+        for name in ("one.md", "two.md", "three.md"):
+            self.add(self.write_draft(name))
+        fake = FakeDo([ok_answer()])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(data["left"], 2)
+        self.assertEqual([e["status"] for e in self.entries()].count("sent"), 1)
+        self.assertEqual(fake.calls[0]["do"], "post_x")
+
+    def test_missing_pause_file_is_not_paused_and_is_written_after_the_do(self):
+        entry = self.add(self.write_draft("draft.md"))
+        self.assertFalse(Path(self.pause_file).exists())
+        fake = FakeDo([ok_answer()])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 1)
+        pause = self.read_pause()
+        self.assertFalse(pause["paused"])
+        self.assertEqual(pause["seen_at"], epoch(T1))
+
+    def test_corrupt_pause_file_is_set_aside_and_exits_2(self):
+        entry = self.add(self.write_draft("draft.md"))
+        Path(self.pause_file).write_text("{not json", encoding="utf-8")
+        fake = FakeDo([ok_answer()])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(data["sent"], 1)
+        self.assertTrue(Path(self.pause_file + ".bad").exists())
+        self.assertFalse(self.read_pause()["paused"])
+
+    def test_empty_queue_makes_no_do_call(self):
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data, {"left": 0, "next_try": None, "ok": True,
+                                "paused": False, "refused": None, "sent": 0})
+        self.assertEqual(fake.calls, [])
+
+    def test_second_drain_at_once_is_skipped_locked(self):
+        entry = self.add(self.write_draft("draft.md"))
+        import fcntl
+        fd = os.open(self.lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fake = FakeDo([])
+            code, data, err = self.run_drain(fake)
+        finally:
+            os.close(fd)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data, {"ok": True, "skipped": "locked"})
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.entries()[0]["status"], "queued")
+
+    # --- the do call failing --------------------------------------------------
+
+    def test_do_timeout_keeps_the_entry_queued_and_exits_1(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([subprocess.TimeoutExpired("do", 180)])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.entries()[0]["status"], "queued")
+        self.assertFalse(Path(self.pause_file).exists())
+        self.assertIn("timed out", err)
+
+    def test_do_error_with_no_refusal_body_keeps_the_entry_queued_and_exits_1(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(1, {"status": "error", "exit": 1,
+                            "error": "the broker is down"})])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.entries()[0]["status"], "queued")
+        self.assertFalse(Path(self.pause_file).exists())
+
+    def test_unreadable_do_answer_keeps_the_entry_queued_and_exits_1(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(0, "this is not json", "raw")])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.entries()[0]["status"], "queued")
+
+    def test_unwritable_pause_file_records_the_post_and_exits_1(self):
+        entry = self.add(self.write_draft("draft.md"))
+        Path(self.pause_file).mkdir()  # a directory, not a file: no write
+        fake = FakeDo([ok_answer()])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(self.entries()[0]["status"], "sent")
+        self.assertIn("cannot write", err)
+
+    # --- refusals --------------------------------------------------------------
+
+    def test_gap_cap_voice_refusals_follow_the_existing_path(self):
+        # The hand's daily-cap rule is `daily_cap`, not `cap`.
+        cases = [
+            ("gap", "gap", {"status": "queued", "next_try": "2026-12-03T13:00:00Z"}),
+            ("daily_cap", "cap", {"status": "waiting", "next_try": "2026-12-04T00:00:00Z"}),
+            ("voice", "voice", {"status": "needs-rewrite", "next_try": None}),
+        ]
+        for rule, reason, want in cases:
+            with self.subTest(rule=rule):
+                entry = self.add(self.write_draft("draft.md"))
+                fake = FakeDo([refused_answer(rule)])
+                code, data, err = self.run_drain(fake)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(data["sent"], 0)
+                self.assertEqual(data["refused"], reason)
+                self.assertFalse(data["paused"])
+                stored = self.entries()[0]
+                self.assertEqual(stored["status"], want["status"])
+                self.assertEqual(stored["next_try"], want["next_try"])
+                self.assertFalse(Path(self.pause_file).exists())
+                Path(self.queue).unlink()
+
+    def test_unknown_refusal_rule_is_recorded_as_other(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([refused_answer("length", length=500, limit=270)])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["refused"], "other")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertIsNone(stored["next_try"])
+        self.assertEqual(stored["refusals"][-1]["reason"], "other")
+        self.assertFalse(Path(self.pause_file).exists())
+
+    def test_studio_pitch_is_not_a_post(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(0, {"status": "ok", "exit": 0, "filed": "studio_pitch",
+                            "result": {"ok": True, "added": True}})])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(data["refused"], "studio_pitch")
+        self.assertEqual(self.entries()[0]["status"], "queued")
+
+    def test_dry_run_answer_is_not_a_post(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(0, {"status": "ok", "exit": 0,
+                            "result": {"ok": True, "dry_run": True,
+                                       "would_post": "hello", "kind": "post"}})])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.entries()[0]["status"], "queued")
+
+    # --- the staged post itself -------------------------------------------------
+
+    def test_missing_ref_file_is_not_posted(self):
+        entry = self.add("notes/gone.md")
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.entries()[0]["status"], "queued")
+
+    def test_ref_outside_the_home_is_not_posted(self):
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("a secret, not a post\n", encoding="utf-8")
+        entry = self.add("../outside.md")
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.entries()[0]["status"], "queued")
+        self.assertIn("escapes", err)
+
+    # --- x_paused as a known reason ----------------------------------------------
+
+    def test_x_paused_is_a_known_refusal_reason(self):
+        self.assertIn("x_paused", post_queue.REASONS)
+        entry = self.add(self.write_draft("draft.md"))
+        for _ in range(3):
+            code, data, _ = self.run_tool("refused", entry["id"],
+                                          "--reason", "x_paused", "--now", T1)
+            self.assertEqual(code, 0, data)
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertIsNone(stored["next_try"])
+        self.assertEqual(stored["refusal_count"], 3)
+
+    # --- pause-status --------------------------------------------------------------
+
+    def test_pause_status_prints_the_pause_file(self):
+        self.write_pause({"paused": True, "next_try": epoch(T2),
+                          "seen_at": epoch(T1), "rule": "x_paused",
+                          "source": "refusal"})
+        code, data, err = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data, {"next_try": epoch(T2), "paused": True,
+                                "rule": "x_paused", "seen_at": epoch(T1),
+                                "source": "refusal"})
+
+    def test_pause_status_without_a_file_is_not_paused(self):
+        code, data, err = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data, {"next_try": None, "paused": False,
+                                "rule": None, "seen_at": epoch(T1),
+                                "source": None})
+
+    def test_pause_status_with_a_corrupt_file_exits_2(self):
+        Path(self.pause_file).write_text("[1, 2", encoding="utf-8")
+        code, data, err = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 2)
+        self.assertIsNone(data)
+        self.assertTrue(Path(self.pause_file + ".bad").exists())
+
+    # --- the cron job, the prompt and the docs --------------------------------------
+
+    def test_cron_job_runs_the_drain_every_15_minutes(self):
+        jobs = cron_policy.load(BRAIN / "cron.toml", REPO / "evals" / "cron.pinned.toml")
+        job = next(j for j in jobs if j["name"] == "teeny.post-queue-drain")
+        self.assertEqual(job["kind"], "shell")
+        self.assertEqual(job["command"], "bin/box post-queue drain")
+        self.assertEqual((job["expr"], job["tz"]), ("*/15 * * * *", "UTC"))
+        self.assertIs(job["enabled"], True)
+        self.assertEqual((job["catch_up_secs"], job["make_up_secs"]), (0, 0))
+        with open(BRAIN / "cron.toml", "rb") as fh:
+            doc = tomllib.load(fh)
+        self.assertLessEqual(len(doc["jobs"]), cron_policy.MAX_JOBS)
+
+    def test_the_job_never_catches_up_a_missed_slot(self):
+        with open(BRAIN / "cron.toml", "rb") as fh:
+            doc = tomllib.load(fh)
+        job = doc["jobs"]["post-queue-drain"]
+        self.assertNotIn("catch_up", job)
+        self.assertNotIn("make_up_hours", job)
+
+    def test_mind_prompt_contains_the_quoted_line_verbatim(self):
+        # There is no section named `interface` in mind.md (issue #1336 says
+        # the line goes in `interface`): it sits with the staged-post line
+        # in the inbox pass, where post-queue is already named.
+        text = (REPO / "brain" / "agents" / "mind.md").read_text(encoding="utf-8")
+        self.assertIn(MIND_LINE, text)
+
+    def test_docs_say_staged_posts_wait_in_post_queue(self):
+        text = (REPO / "docs" / "mind.md").read_text(encoding="utf-8")
+        self.assertIn("staged X posts wait in post-queue", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
