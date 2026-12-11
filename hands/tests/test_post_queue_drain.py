@@ -40,8 +40,8 @@ T1 = "2026-12-03T07:00:00Z"
 T2 = "2026-12-03T12:00:00Z"
 PAST = "2026-12-03T05:00:00Z"
 
-MIND_LINE = ('Staged X posts: post-queue add; drain sends them, no retry wake. '
-             'x-pause.json paused before next_try: no X tries.')
+MIND_LINE = ('Stage X: `python3 -I repo/home/tools/post-queue/run.py add REF`; '
+             'drain sends, no retry wake. Paused<next_try: skip X.')
 
 
 def epoch(iso):
@@ -167,7 +167,11 @@ class DrainTest(unittest.TestCase):
         self.assertTrue(data["paused"])
         self.assertEqual(data["next_try"], epoch(T2))
         self.assertEqual(len(fake.calls), 1)
-        self.assertEqual(self.entries()[0]["status"], "queued")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["refusals"][-1]["reason"], "x_paused")
+        self.assertEqual(stored["events"][-1]["result"], "refused")
+        self.assertNotIn("claimed_at", stored)
         pause = self.read_pause()
         self.assertEqual(pause, {"next_try": epoch(T2), "paused": True,
                                  "rule": "x_paused", "seen_at": epoch(T1),
@@ -287,15 +291,45 @@ class DrainTest(unittest.TestCase):
         self.assertFalse(Path(self.pause_file).exists())
         self.assertIn("timed out", err)
 
-    def test_do_error_with_no_refusal_body_keeps_the_entry_queued_and_exits_1(self):
+    def test_do_error_with_a_hand_result_keeps_the_outcome_unknown(self):
+        # A hand ran and errored: the post may have gone out, so the claim
+        # stays and the entry leaves automatic selection.
         entry = self.add(self.write_draft("draft.md"))
         fake = FakeDo([(1, {"status": "error", "exit": 1,
-                            "error": "the broker is down"})])
+                            "result": {"ok": False, "error": "boom"},
+                            "error": "boom"})])
         code, data, err = self.run_drain(fake)
         self.assertEqual(code, 1)
         self.assertEqual(data["sent"], 0)
-        self.assertEqual(self.entries()[0]["status"], "queued")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertIn("claimed_at", stored)
+        self.assertIn("unknown_at", stored)
         self.assertFalse(Path(self.pause_file).exists())
+
+    def test_broker_unreachable_clears_the_claim_and_stays_due(self):
+        # The broker client's own answer when it never reached a hand
+        # (bin/lib/broker_client.py): status error, no result. Nothing was
+        # sent, so the entry must not quietly leave the queue while the
+        # spine is down; the next slot retries it.
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(1, {"status": "error",
+                            "error": "the broker is not answering at "
+                                     "http://127.0.0.1:9/do: [Errno 111] "
+                                     "Connection refused"})])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 0)
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertNotIn("claimed_at", stored)
+        self.assertNotIn("unknown_at", stored)
+        self.assertIn("could not reach the broker", err)
+        # Still due: the next drain sends it.
+        fake = FakeDo([ok_answer()])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 1)
 
     def test_unreadable_do_answer_keeps_the_entry_queued_and_exits_1(self):
         entry = self.add(self.write_draft("draft.md"))
@@ -350,6 +384,49 @@ class DrainTest(unittest.TestCase):
         self.assertIsNone(stored["next_try"])
         self.assertEqual(stored["refusals"][-1]["reason"], "other")
         self.assertFalse(Path(self.pause_file).exists())
+
+    def test_held_refusal_parks_at_once_and_is_never_resent(self):
+        # The guard's hold arrives with no rule; a held text is never sent
+        # again, so one hold parks the entry instead of resending it at
+        # the next two slots.
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(2, {"status": "refused", "exit": 2,
+                            "result": {"ok": False, "refused": "held",
+                                       "category": "spam", "hold_id": 7},
+                            "reason": "held"})])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(data["refused"], "other")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "parked")
+        self.assertIsNone(stored["next_try"])
+        self.assertNotIn("claimed_at", stored)
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.calls, [])
+
+    def test_judge_failed_hold_and_no_rule_refusal_back_off_like_gap(self):
+        # judge_failed: the judge could not judge, so retry later. A
+        # refusal with no rule likewise must not retry at the next slot.
+        cases = [
+            {"ok": False, "refused": "held", "hold_id": 7,
+             "judge_failed": True},
+            {"ok": False, "refused": "the hand said no"},
+        ]
+        for result in cases:
+            with self.subTest(result=result):
+                entry = self.add(self.write_draft("draft.md"))
+                fake = FakeDo([(2, {"status": "refused", "exit": 2,
+                                    "result": result, "reason": "no"})])
+                code, data, err = self.run_drain(fake)
+                self.assertEqual(code, 0, err)
+                stored = self.entries()[0]
+                self.assertEqual(stored["status"], "queued")
+                self.assertEqual(stored["next_try"], "2026-12-03T13:00:00Z")
+                self.assertNotIn("claimed_at", stored)
+                Path(self.queue).unlink()
 
     def test_studio_pitch_is_not_a_post(self):
         entry = self.add(self.write_draft("draft.md"))
@@ -457,6 +534,81 @@ class DrainTest(unittest.TestCase):
         self.assertNotIn("unknown_at", stored)
         code, data, _ = self.run_tool("next", "--now", T1)
         self.assertEqual(data["entry"]["id"], entry["id"])
+
+    def test_same_second_rival_claim_wins_and_no_do_call_is_made(self):
+        # A second drain with a different lock file picks the same entry
+        # in the same second and claims it first: the timestamp alone
+        # cannot tell the claims apart, the unique claim id can.
+        entry = self.add(self.write_draft("draft.md"))
+        real_pick = post_queue._pick_due
+        def pick_then_rival_claims(path, at):
+            entries, picked = real_pick(path, at)
+            rival = post_queue.load_queue(path)
+            rival[0]["claimed_at"] = post_queue.fmt_time(at)
+            rival[0]["claim_id"] = "rival-claim"
+            post_queue.save_queue(path, rival)
+            return entries, picked
+        post_queue._pick_due = pick_then_rival_claims
+        try:
+            fake = FakeDo([])
+            code, data, err = self.run_drain(fake)
+        finally:
+            post_queue._pick_due = real_pick
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.entries()[0]["claim_id"], "rival-claim")
+
+    def test_claim_rechecks_due_after_a_concurrent_refusal(self):
+        # Another caller records a gap refusal between pick and claim:
+        # the future next_try must stop this drain posting early.
+        entry = self.add(self.write_draft("draft.md"))
+        real_pick = post_queue._pick_due
+        def pick_then_refused(path, at):
+            entries, picked = real_pick(path, at)
+            live = post_queue.load_queue(path)
+            live[0]["next_try"] = "2026-12-03T13:00:00Z"
+            post_queue.save_queue(path, live)
+            return entries, picked
+        post_queue._pick_due = pick_then_refused
+        try:
+            fake = FakeDo([])
+            code, data, err = self.run_drain(fake)
+        finally:
+            post_queue._pick_due = real_pick
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(fake.calls, [])
+        self.assertNotIn("claimed_at", self.entries()[0])
+
+    def test_expired_unknown_entry_reserves_its_ref_until_reconciled(self):
+        # An unknown outcome that expires before reconciliation must not
+        # let the same draft be queued again: it may already have posted.
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([subprocess.TimeoutExpired("do", 180)])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        stored = post_queue.load_queue(self.queue)
+        stored[0]["status"] = "expired"
+        post_queue.save_queue(self.queue, stored)
+        code, data, _ = self.run_tool("add", "notes/draft.md", "0",
+                                      "--now", T1)
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data["already_queued"])
+        self.assertEqual(len(self.entries()), 1)
+        # Reconciled as not posted, even though expired: markers clear
+        # and the reference can be queued again.
+        code, data, _ = self.run_tool("refused", entry["id"], "--reason",
+                                      "other", "--now", T1)
+        self.assertEqual(code, 0, data)
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "expired")
+        self.assertNotIn("claimed_at", stored)
+        self.assertNotIn("unknown_at", stored)
+        code, data, _ = self.run_tool("add", "notes/draft.md", "0",
+                                      "--now", T1)
+        self.assertEqual(code, 0, data)
+        self.assertFalse(data["already_queued"])
 
     def test_success_after_concurrent_expiry_still_records_the_post(self):
         entry = self.add(self.write_draft("draft.md"))
