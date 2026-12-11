@@ -40,9 +40,8 @@ T1 = "2026-12-03T07:00:00Z"
 T2 = "2026-12-03T12:00:00Z"
 PAST = "2026-12-03T05:00:00Z"
 
-MIND_LINE = ('A staged X post goes into post-queue with add; I never arm a wake to retry it. '
-             'While work/x-pause.json says "paused": true, I do not try, search or schedule '
-             'anything on X: the post-queue drain sends it.')
+MIND_LINE = ('Staged X posts: post-queue add; drain sends them, no retry wake. '
+             'x-pause.json paused before next_try: no X tries.')
 
 
 def epoch(iso):
@@ -362,7 +361,9 @@ class DrainTest(unittest.TestCase):
         self.assertEqual(data["refused"], "studio_pitch")
         self.assertEqual(self.entries()[0]["status"], "queued")
 
-    def test_dry_run_answer_is_not_a_post(self):
+    def test_dry_run_answer_is_not_a_post_and_backs_the_entry_off(self):
+        # A dry_run is no defect in the draft, but leaving the entry due
+        # would retry it every slot and block the queue behind it.
         entry = self.add(self.write_draft("draft.md"))
         fake = FakeDo([(0, {"status": "ok", "exit": 0,
                             "result": {"ok": True, "dry_run": True,
@@ -370,18 +371,106 @@ class DrainTest(unittest.TestCase):
         code, data, err = self.run_drain(fake)
         self.assertEqual(code, 1)
         self.assertEqual(data["sent"], 0)
-        self.assertEqual(self.entries()[0]["status"], "queued")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["next_try"], "2026-12-03T13:00:00Z")
+        self.assertNotIn("claimed_at", stored)
+        self.assertEqual(stored.get("refusal_count", 0), 0)
 
     # --- the staged post itself -------------------------------------------------
 
-    def test_missing_ref_file_is_not_posted(self):
+    def test_missing_ref_file_is_not_posted_and_is_backed_off(self):
         entry = self.add("notes/gone.md")
         fake = FakeDo([])
         code, data, err = self.run_drain(fake)
         self.assertEqual(code, 1)
         self.assertEqual(data["sent"], 0)
         self.assertEqual(fake.calls, [])
-        self.assertEqual(self.entries()[0]["status"], "queued")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["next_try"], "2026-12-03T13:00:00Z")
+        self.assertEqual(stored["refusals"][-1]["reason"], "other")
+
+    def test_unreadable_head_does_not_block_the_next_due_post(self):
+        gone = self.add("notes/gone.md", priority="5")
+        good = self.add(self.write_draft("good.md"))
+        fake = FakeDo([ok_answer()])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(len(fake.calls), 1)
+        stored = {e["id"]: e for e in self.entries()}
+        self.assertEqual(stored[good["id"]]["status"], "sent")
+        self.assertEqual(stored[gone["id"]]["status"], "queued")
+        self.assertEqual(stored[gone["id"]]["next_try"],
+                         "2026-12-03T13:00:00Z")
+
+    def test_links_refusal_takes_the_cap_path(self):
+        # The hand's link budget is a not-today refusal: retry at the next
+        # UTC day, never park after three 15-minute retries.
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([refused_answer("links")])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["refused"], "cap")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "waiting")
+        self.assertEqual(stored["next_try"], "2026-12-04T00:00:00Z")
+        self.assertNotIn("claimed_at", stored)
+
+    def test_claimed_entry_is_skipped_by_next_while_posting(self):
+        entry = self.add(self.write_draft("draft.md"))
+        seen = {}
+        def fake(cli, body, timeout=None):
+            code, data, _ = self.run_tool("next", "--now", T1)
+            seen["next"] = data
+            return ok_answer()[0], json.dumps(ok_answer()[1])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 1)
+        self.assertIsNone(seen["next"]["entry"])
+        self.assertNotIn("claimed_at", self.entries()[0])
+
+    def test_unknown_outcome_is_never_resent_until_reconciled(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([subprocess.TimeoutExpired("do", 180)])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertIn("claimed_at", stored)
+        self.assertIn("unknown_at", stored)
+        # The next drain makes no do call for it, and `next` skips it.
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(fake.calls, [])
+        code, data, _ = self.run_tool("next", "--now", T1)
+        self.assertIsNone(data["entry"])
+        # Reconciled as not posted: the claim clears and it is due again.
+        code, data, _ = self.run_tool("refused", entry["id"], "--reason",
+                                      "other", "--now", T1)
+        self.assertEqual(code, 0, data)
+        stored = self.entries()[0]
+        self.assertNotIn("claimed_at", stored)
+        self.assertNotIn("unknown_at", stored)
+        code, data, _ = self.run_tool("next", "--now", T1)
+        self.assertEqual(data["entry"]["id"], entry["id"])
+
+    def test_success_after_concurrent_expiry_still_records_the_post(self):
+        entry = self.add(self.write_draft("draft.md"))
+        def fake(cli, body, timeout=None):
+            entries = post_queue.load_queue(self.queue)
+            entries[0]["status"] = "expired"
+            post_queue.save_queue(self.queue, entries)
+            return ok_answer()[0], json.dumps(ok_answer()[1])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 1)
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "sent")
+        self.assertEqual(stored["events"][-1]["result"], "posted")
 
     def test_ref_outside_the_home_is_not_posted(self):
         outside = Path(self.tmp.name) / "outside.md"
@@ -442,7 +531,7 @@ class DrainTest(unittest.TestCase):
         job = next(j for j in jobs if j["name"] == "teeny.post-queue-drain")
         self.assertEqual(job["kind"], "shell")
         self.assertEqual(job["command"], "bin/box post-queue drain")
-        self.assertEqual((job["expr"], job["tz"]), ("*/15 * * * *", "UTC"))
+        self.assertEqual((job["expr"], job["tz"]), ("7-59/15 * * * *", "UTC"))
         self.assertIs(job["enabled"], True)
         self.assertEqual((job["catch_up_secs"], job["make_up_secs"]), (0, 0))
         with open(BRAIN / "cron.toml", "rb") as fh:
@@ -458,10 +547,17 @@ class DrainTest(unittest.TestCase):
 
     def test_mind_prompt_contains_the_quoted_line_verbatim(self):
         # There is no section named `interface` in mind.md (issue #1336 says
-        # the line goes in `interface`): it sits with the staged-post line
-        # in the inbox pass, where post-queue is already named.
+        # the line goes in `interface`): it sits in the inbox pass, where
+        # post-queue is already named, shortened at the maintainer's
+        # request so the prompt stays under its 9,400-byte cap, with the
+        # pause prohibition bounded by next_try.
         text = (REPO / "brain" / "agents" / "mind.md").read_text(encoding="utf-8")
         self.assertIn(MIND_LINE, text)
+        self.assertLess(len(text.encode("utf-8")), 9_400)
+
+    def test_architecture_doc_names_the_drain_job(self):
+        text = (REPO / "docs" / "architecture.md").read_text(encoding="utf-8")
+        self.assertIn("`post-queue-drain` (`bin/box post-queue drain`", text)
 
     def test_docs_say_staged_posts_wait_in_post_queue(self):
         text = (REPO / "docs" / "mind.md").read_text(encoding="utf-8")

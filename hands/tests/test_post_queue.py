@@ -574,10 +574,12 @@ class PostQueueTest(unittest.TestCase):
         self.assertNotIn("Traceback", err.getvalue())
 
     def test_the_mind_prompt_names_a_command_its_shell_can_run(self):
-        # The mind's home has bin/teeny only, not bin/box: it runs a tool from
-        # its copy of the repo, as the voice-data-gate skill does.
+        # The mind's home has bin/teeny only, not bin/box. Since the drain
+        # (issue #1336) the mind only stages posts with post-queue add; it
+        # no longer runs `next` to send them itself.
         text = (REPO / "brain" / "agents" / "mind.md").read_text(encoding="utf-8")
-        self.assertIn("python3 -I repo/home/tools/post-queue/run.py next", text)
+        self.assertIn("Staged X posts: post-queue add; drain sends them", text)
+        self.assertNotIn("home/tools/post-queue/run.py next", text)
         self.assertNotIn("bin/box post-queue", text)
         self.assertIn("voice-data-gate", text)
 
