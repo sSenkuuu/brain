@@ -43,8 +43,12 @@ shell and the tests.
   nothing: the pause file says when to try again, and it does not count
   toward parking. Three non-cap refusals park the entry, `queued` or `waiting`.
 - `next` and `add` mark an active entry whose expiry has passed `expired`,
-  so its reference can be queued again. `refused` only works on a queued
-  entry, and a voice refusal stays needs-rewrite however many came before.
+  so its reference can be queued again — unless the entry is claimed or
+  its post outcome is unknown, in which case the reference stays reserved
+  until `sent`/`refused` reconciliation clears the markers, so a post that
+  may already have gone out is never queued twice. `refused` works on a
+  queued or expired entry (reconciliation), and a voice refusal stays
+  needs-rewrite however many came before.
 - Each run takes a lock on the queue file and writes it by rename, so two
   runs at once do not lose an entry.
 - `sent` closes an entry and records `posted`. It is an acknowledgement of a
@@ -54,7 +58,10 @@ shell and the tests.
   15 minutes at :07/:22/:37/:52 UTC) sends at most one due entry per run.
   It takes the non-blocking lock `state/box/tools/post-queue/drain.lock`
   (a second drain at once prints `{"ok": true, "skipped": "locked"}` and
-  exits 0), reads the X hand's pause from `state/home/work/x-pause.json`,
+  exits 0), reads its own pause file `state/home/work/x-pause.json`
+  (only the drain writes it; the X hand's credit pause lives in its SQLite
+  store, so a pause another caller started is learned from the first
+  `x_paused` refusal),
   and while the file says `paused: true` and now is before `next_try` it
   makes no `do` call and exits 0; a `paused: true` file whose `next_try`
   has passed no longer blocks anything, X tries included. Otherwise it
@@ -64,31 +71,40 @@ shell and the tests.
   hours (three such refusals park it), and the drain moves on to the next
   due entry in the same run, so one unreadable draft never blocks the
   queue. Before posting, the drain claims the entry in the queue file
-  (`claimed_at`), so `next` skips it while the post is in flight and the
-  mind cannot post the same text. It posts through `$TEENY_CLI do`
+  (`claimed_at` plus a unique `claim_id`, rechecking due-ness under the
+  queue lock), so `next` skips it while the post is in flight, the mind
+  cannot post the same text, and a second drain with a different lock file
+  (standalone vs cron) cannot claim the same entry in the same second. It posts through `$TEENY_CLI do`
   (`post_x`, the verb the mind uses). On success it marks the entry
   `sent` (even if it expired while the call ran) and writes the pause
-  file as not paused. On an `x_paused` refusal it leaves the entry queued
-  and writes the pause file as paused, with `next_try` from the refusal
+  file as not paused. On an `x_paused` refusal it leaves the entry queued,
+  records the refusal, and writes the pause file as paused, with
+  `next_try` from the refusal
   body's `next_at` time (what the hand's `writes_paused()` returns) or
   now + 900 seconds when the body carries none usable. On a `gap`, `cap`
   or `voice` refusal it hands off to the existing `refused` handling and
   leaves the pause file unchanged; the hand's `daily_cap` and `links`
   rules both take the `cap` path (retry at the next UTC day), since both
-  only mean "not today". A `dry_run` answer or a studio pitch backs the
+  only mean "not today". A guard hold (`held`, or a `rewrite` refusal)
+  parks the entry at once — a held text is never sent again — while a
+  `judge_failed` hold and any other refusal with no rule back off 6 hours
+  like `gap`. A `dry_run` answer or a studio pitch backs the
   entry off 6 hours without a refusal. An outcome that may have posted —
-  a timeout, an unreadable answer, an error or ok answer with no post id
-  and no refusal body — keeps the claim and stamps `unknown_at`: the
-  entry leaves automatic selection (`next` and later drains skip it)
-  until it is reconciled, with `sent <id>` when the post went out or
-  `refused <id> other` when it provably did not, so it is never resent
-  blind. A `do` call that could not run at all clears the claim: nothing
-  was posted.
+  a timeout, an unreadable answer, an error with a hand result or ok
+  answer with no post id and no refusal body — keeps the claim and stamps
+  `unknown_at`: the entry leaves automatic selection (`next` and later
+  drains skip it) until it is reconciled, with `sent <id>` when the post
+  went out or `refused <id> other` when it provably did not, so it is
+  never resent blind. A `do` call that could not run at all, and a
+  `status: "error"` answer with no `result` (the broker client never
+  reached a hand: the broker is not answering), clear the claim: nothing
+  was posted, and the entry stays due for the next slot.
   It prints one JSON line (`sent`, the refusal rule or null, `paused`,
   `next_try` as an epoch, `left` active entries). Exit 1 when the `do`
-  call failed with no refusal body, the staged post could not be read, or
-  the pause file could not be written (the queue result is still
-  recorded); exit 2 when the queue or pause file was corrupt — a corrupt
+  call failed with no refusal body, every due staged post was unreadable,
+  or the pause file could not be written (the queue result is still
+  recorded; an unreadable draft skipped for a later entry that posts
+  exits 0); exit 2 when the queue or pause file was corrupt — a corrupt
   pause file is renamed to `x-pause.json.bad` and treated as not paused.
 - `pause-status` prints the pause file (`paused`, `next_try` as an epoch,
   `seen_at`, `rule`, `source`: `refusal` or `interval`). A missing file is
@@ -118,5 +134,6 @@ path in `--queue` / `POST_QUEUE_FILE`.
 Times are ISO 8601 UTC (`2026-12-03T06:00:00Z`). Exit 0 on success, 1 on
 a usage error, 2 when the queue file cannot be read; `drain` and
 `pause-status` also exit 2 when the pause file was corrupt, and `drain`
-exits 1 when its `do` call failed with no refusal body, its staged post
-could not be read, or the pause file could not be written.
+exits 1 when its `do` call failed with no refusal body, every due staged
+post was unreadable, or the pause file could not be written (an unreadable
+draft skipped for a later entry that posts exits 0).
