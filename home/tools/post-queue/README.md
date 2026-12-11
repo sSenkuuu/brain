@@ -51,20 +51,39 @@ shell and the tests.
   post that already went out, so it is accepted even if the entry expired
   meanwhile.
 - `drain` (issue #1336, run by the `teeny.post-queue-drain` cron job every
-  15 minutes) sends at most one due entry per run. It takes the
-  non-blocking lock `state/box/tools/post-queue/drain.lock` (a second drain
-  at once prints `{"ok": true, "skipped": "locked"}` and exits 0), reads
-  the X hand's pause from `state/home/work/x-pause.json`, and while the
-  file says `paused: true` and now is before `next_try` it makes no `do`
-  call and exits 0. Otherwise it reads the due entry's staged text — the
-  file its `ref` names under the mind's home — and posts it through
-  `$TEENY_CLI do` (`post_x`, the verb the mind uses). On success it marks
-  the entry `sent` and writes the pause file as not paused. On an
-  `x_paused` refusal it leaves the entry queued and writes the pause file
-  as paused, with `next_try` from the refusal body's `next_at` time (what
-  the hand's `writes_paused()` returns) or now + 900 seconds when the body
-  carries none usable. On a `gap`, `cap` or `voice` refusal it hands off
-  to the existing `refused` handling and leaves the pause file unchanged.
+  15 minutes at :07/:22/:37/:52 UTC) sends at most one due entry per run.
+  It takes the non-blocking lock `state/box/tools/post-queue/drain.lock`
+  (a second drain at once prints `{"ok": true, "skipped": "locked"}` and
+  exits 0), reads the X hand's pause from `state/home/work/x-pause.json`,
+  and while the file says `paused: true` and now is before `next_try` it
+  makes no `do` call and exits 0; a `paused: true` file whose `next_try`
+  has passed no longer blocks anything, X tries included. Otherwise it
+  reads the due entry's staged text — the file its `ref` names under the
+  mind's home. An entry whose text cannot be read (deleted, empty, or
+  escaping the home) is recorded as an `other` refusal, backed off 6
+  hours (three such refusals park it), and the drain moves on to the next
+  due entry in the same run, so one unreadable draft never blocks the
+  queue. Before posting, the drain claims the entry in the queue file
+  (`claimed_at`), so `next` skips it while the post is in flight and the
+  mind cannot post the same text. It posts through `$TEENY_CLI do`
+  (`post_x`, the verb the mind uses). On success it marks the entry
+  `sent` (even if it expired while the call ran) and writes the pause
+  file as not paused. On an `x_paused` refusal it leaves the entry queued
+  and writes the pause file as paused, with `next_try` from the refusal
+  body's `next_at` time (what the hand's `writes_paused()` returns) or
+  now + 900 seconds when the body carries none usable. On a `gap`, `cap`
+  or `voice` refusal it hands off to the existing `refused` handling and
+  leaves the pause file unchanged; the hand's `daily_cap` and `links`
+  rules both take the `cap` path (retry at the next UTC day), since both
+  only mean "not today". A `dry_run` answer or a studio pitch backs the
+  entry off 6 hours without a refusal. An outcome that may have posted —
+  a timeout, an unreadable answer, an error or ok answer with no post id
+  and no refusal body — keeps the claim and stamps `unknown_at`: the
+  entry leaves automatic selection (`next` and later drains skip it)
+  until it is reconciled, with `sent <id>` when the post went out or
+  `refused <id> other` when it provably did not, so it is never resent
+  blind. A `do` call that could not run at all clears the claim: nothing
+  was posted.
   It prints one JSON line (`sent`, the refusal rule or null, `paused`,
   `next_try` as an epoch, `left` active entries). Exit 1 when the `do`
   call failed with no refusal body, the staged post could not be read, or

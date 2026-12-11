@@ -49,13 +49,20 @@ Rules (issue #839):
 - `sent` closes an entry and records `posted`.
 - `drain` sends at most one due entry per run (issue #1336): it reads the
   X hand's pause from `state/home/work/x-pause.json` and skips the run
-  while the pause is active; otherwise it posts the due entry's staged
-  text through `$TEENY_CLI do` (`post_x`, the verb the mind uses) and
-  marks it `sent` on success. An `x_paused` refusal leaves the entry
-  queued and writes the pause file; a `gap`, `cap` or `voice` refusal
-  goes to the existing `refused` handling. It takes the non-blocking
-  lock `state/box/tools/post-queue/drain.lock`, so a second drain at
-  once prints `{"ok": true, "skipped": "locked"}` and exits 0.
+  while the pause is active; otherwise it claims the due entry in the
+  queue file (so `next` skips it while the post is in flight), posts its
+  staged text through `$TEENY_CLI do` (`post_x`, the verb the mind uses)
+  and marks it `sent` on success. An entry whose staged text cannot be
+  read is recorded as refused and backed off, and the drain moves on to
+  the next due entry in the same run. An `x_paused` refusal leaves the
+  entry queued and writes the pause file; a `gap`, `cap` (the hand's
+  `daily_cap` and `links` rules) or `voice` refusal goes to the existing
+  `refused` handling. An outcome that may have posted (a timeout, an
+  unreadable or id-less answer) keeps the claim: the entry leaves
+  automatic selection until it is reconciled with `sent` or `refused`,
+  so it is never resent blind. It takes the non-blocking lock
+  `state/box/tools/post-queue/drain.lock`, so a second drain at once
+  prints `{"ok": true, "skipped": "locked"}` and exits 0.
 - `pause-status` prints the pause file.
 - Every result is appended to `events`: `posted`, `carried`, `expired` or
   `refused`. `stats --days 7` counts those events in the window, including
@@ -205,7 +212,8 @@ def _is_entry(row):
     for key in ("id", "ref", "kind", "status"):
         if key in row and not isinstance(row[key], str):
             return False
-    for key in ("added", "ready", "expires", "next_try"):
+    for key in ("added", "ready", "expires", "next_try",
+                "claimed_at", "unknown_at"):
         if key in row and row[key] is not None and not isinstance(row[key], str):
             return False
     for key in ("priority", "refusal_count"):
@@ -529,6 +537,12 @@ def new_entry(ref, priority, expires, at, kind="thought", ready=None):
 def is_due(entry, at):
     if entry.get("status") not in ACTIVE_STATUSES:
         return False
+    # A claimed entry is being posted by the drain right now, or its post's
+    # outcome is unknown: `next` must not hand it to the mind, and no later
+    # drain may send it again until the claim is reconciled (`sent` when the
+    # post went out, `refused` when it provably did not).
+    if entry.get("claimed_at") or entry.get("unknown_at"):
+        return False
     expires = parse_time(entry.get("expires"))
     if expires is not None and expires <= at:
         return False
@@ -609,6 +623,8 @@ def cmd_next(flags, pos, at):
     for e in entries:
         if e.get("status") not in ACTIVE_STATUSES:
             continue
+        if e.get("claimed_at") or e.get("unknown_at"):
+            continue
         expires = parse_time(e.get("expires"))
         if expires is not None and expires <= when:
             continue
@@ -647,6 +663,8 @@ def _apply_refused(entry, reason, at):
         elif reason == "voice":
             entry["status"] = "needs-rewrite"
             entry["next_try"] = None
+    entry.pop("claimed_at", None)
+    entry.pop("unknown_at", None)
     non_cap = sum(1 for r in entry["refusals"]
                   if r.get("reason") not in ("cap", "x_paused"))
     if non_cap >= PARK_AFTER_REFUSALS and entry["status"] in ACTIVE_STATUSES:
@@ -658,6 +676,8 @@ def _mark_sent(entry, at):
     """Close an entry as posted, without the load, save or print."""
     entry["status"] = "sent"
     entry["next_try"] = None
+    entry.pop("claimed_at", None)
+    entry.pop("unknown_at", None)
     record_result(entry, "posted", at)
 
 
@@ -820,14 +840,45 @@ def _reread_entry(path, entry_id):
     return entries, entry
 
 
+def _record_on_entry(queue, entry_id, change):
+    """Re-read the queue under its lock, apply `change` to one entry if it
+    is still there, save, and return (entries, entry or None)."""
+    with locked(queue):
+        entries, live = _reread_entry(queue, entry_id)
+        if live is not None:
+            change(live)
+            save_queue(queue, entries)
+        return entries, live
+
+
+def _clear_claim(entry):
+    entry.pop("claimed_at", None)
+    entry.pop("unknown_at", None)
+
+
+def _back_off(entry, at):
+    """A not-now outcome that is no defect in the draft (dry_run, a studio
+    pitch): clear the claim and move the retry past the next drain slots,
+    so the entry does not block the queue behind it."""
+    _clear_claim(entry)
+    if entry.get("status") in ACTIVE_STATUSES:
+        entry["next_try"] = fmt_time(at + GAP_RETRY)
+
+
 def cmd_drain(flags, pos, at):
     """Send at most one due staged post (issue #1336). In order: the drain
     lock, the pause file, the due entry, one `$TEENY_CLI do` call, then the
-    record. The queue lock is held only around each read-change-write, never
-    across the `do` call, so the mind's `next` is not stalled by a post.
-    Exit 2 wins when the pause file was corrupt this run (it was set aside);
-    otherwise 1 when the post did not go out and no refusal body explains
-    why, or the pause file could not be written; else 0."""
+    record. The entry is claimed in the queue file before the `do` call, so
+    `next` skips it while the post is in flight and no later drain resends
+    it while its outcome is unknown; the queue lock itself is held only
+    around each read-change-write, never across the `do` call. An entry
+    whose staged text cannot be read is recorded as refused and backed
+    off, and the drain moves on to the next due entry in the same run, so
+    one unreadable draft never blocks the queue. Exit 2 wins when the
+    pause file was corrupt this run (it was set aside); otherwise 1 when
+    the post did not go out and no refusal body explains why, when every
+    due entry was unreadable, or when the pause file could not be written;
+    else 0."""
     if pos:
         return fail("usage: drain takes no arguments")
     queue = flags.get("queue") or os.environ.get("POST_QUEUE_FILE") or default_queue_path()
@@ -847,42 +898,75 @@ def cmd_drain(flags, pos, at):
             _drain_out(0, None, True, float(pause["next_try"]), left,
                        skipped="x_paused")
             return 0
-        with locked(queue):
-            entries, entry = _pick_due(queue, at)
-        if entry is None:
+        # Pick the due entry, stepping over unreadable drafts: each is
+        # recorded as an `other` refusal with a backoff (three park it), so
+        # a deleted or empty draft cannot head-of-line block later posts.
+        unreadable = 0
+        while True:
+            with locked(queue):
+                entries, entry = _pick_due(queue, at)
+            if entry is None:
+                _drain_out(0, "other" if unreadable else None, False, None,
+                           _active_left(entries))
+                return exit_corrupt or (1 if unreadable else 0)
+            text = read_ref_text(entry["ref"])
+            if text is not None:
+                break
+            unreadable += 1
+            print(f"post-queue: drain could not read {entry['id']}'s staged "
+                  "post; recording a refusal and moving on", file=sys.stderr)
+            def refuse_unreadable(live, at=at):
+                if live.get("status") in ACTIVE_STATUSES:
+                    _apply_refused(live, "other", at)
+                    if live.get("status") in ACTIVE_STATUSES:
+                        live["next_try"] = fmt_time(at + GAP_RETRY)
+            _record_on_entry(queue, entry["id"], refuse_unreadable)
+        # Claim the entry before releasing the queue lock for the `do`
+        # call: `next` skips a claimed entry, so the mind cannot post the
+        # same text while this call is in flight.
+        def claim(live, at=at):
+            if live.get("status") in ACTIVE_STATUSES and not live.get("claimed_at"):
+                live["claimed_at"] = fmt_time(at)
+        entries, live = _record_on_entry(queue, entry["id"], claim)
+        if live is None or live.get("claimed_at") != fmt_time(at):
             _drain_out(0, None, False, None, _active_left(entries))
             return exit_corrupt
-        text = read_ref_text(entry["ref"])
-        if text is None:
-            print(f"post-queue: drain left {entry['id']} queued: its staged "
-                  "post could not be read", file=sys.stderr)
-            _drain_out(0, None, False, None, _active_left(entries))
-            return exit_corrupt or 1
         cli = os.environ.get("TEENY_CLI", "bin/teeny")
         try:
             # The broker client's exit code (0 ok, 2 refused, 1 error) says
             # the same as the answer's `status`, so only the JSON is read.
             _, stdout = _call_do(cli, {"do": X_POST_VERB, "text": text})
         except subprocess.TimeoutExpired:
+            # The broker may still be posting: the outcome is unknown, so
+            # the claim stays and the entry leaves automatic selection
+            # until it is reconciled, never resent on the next slot.
             print(f"post-queue: $TEENY_CLI do timed out after {DO_TIMEOUT}s; "
-                  f"{entry['id']} stays queued", file=sys.stderr)
+                  f"{entry['id']}'s outcome is unknown and it stays claimed",
+                  file=sys.stderr)
+            entries, _ = _record_on_entry(
+                queue, entry["id"],
+                lambda live: live.__setitem__("unknown_at", fmt_time(at)))
             _drain_out(0, None, False, None, _active_left(entries))
             return exit_corrupt or 1
         except OSError as exc:
+            # The call never ran, so nothing was posted: clear the claim
+            # and the entry stays eligible for the next drain.
             print(f"post-queue: cannot run $TEENY_CLI do: {exc}; "
                   f"{entry['id']} stays queued", file=sys.stderr)
+            entries, _ = _record_on_entry(queue, entry["id"], _clear_claim)
             _drain_out(0, None, False, None, _active_left(entries))
             return exit_corrupt or 1
         try:
             answer = json.loads(stdout)
         except (ValueError, RecursionError):
-            print("post-queue: $TEENY_CLI do answered unreadable JSON; "
-                  f"{entry['id']} stays queued", file=sys.stderr)
-            _drain_out(0, None, False, None, _active_left(entries))
-            return exit_corrupt or 1
+            answer = None
         if not isinstance(answer, dict):
             print("post-queue: $TEENY_CLI do answered unreadable JSON; "
-                  f"{entry['id']} stays queued", file=sys.stderr)
+                  f"{entry['id']}'s outcome is unknown and it stays claimed",
+                  file=sys.stderr)
+            entries, _ = _record_on_entry(
+                queue, entry["id"],
+                lambda live: live.__setitem__("unknown_at", fmt_time(at)))
             _drain_out(0, None, False, None, _active_left(entries))
             return exit_corrupt or 1
         status = answer.get("status")
@@ -890,13 +974,14 @@ def cmd_drain(flags, pos, at):
         if status == "ok" and isinstance(result.get("id"), str) and "filed" not in answer:
             # Sent. Record the queue result first, then the pause file: a
             # pause file that cannot be written still leaves the post
-            # recorded, and exits 1 so the cron receipt shows it.
-            with locked(queue):
-                entries, live = _reread_entry(queue, entry["id"])
-                if live is not None and live.get("status") in ACTIVE_STATUSES:
+            # recorded, and exits 1 so the cron receipt shows it. An entry
+            # that expired while `do` ran still records its posted event:
+            # expiry limits selection, it does not erase a completed post.
+            def mark(live, at=at):
+                if live.get("status") in ACTIVE_STATUSES + ("expired",):
                     _mark_sent(live, at)
-                    save_queue(queue, entries)
-                left = _active_left(entries)
+            entries, _ = _record_on_entry(queue, entry["id"], mark)
+            left = _active_left(entries)
             ok = write_pause(pfile, {"paused": False, "next_try": None,
                                      "seen_at": now, "rule": None,
                                      "source": None})
@@ -905,18 +990,22 @@ def cmd_drain(flags, pos, at):
                 return 1
             return exit_corrupt
         if status == "ok" and "filed" in answer:
-            # Filed as a studio pitch (STUDIO=1), not posted: the post never
-            # went out, so the entry stays queued and nothing is marked.
+            # Filed as a studio pitch (STUDIO=1), not posted: back the
+            # entry off so it does not block the queue every slot.
             print(f"post-queue: $TEENY_CLI do filed {entry['id']} as a "
-                  "studio pitch, not a post; it stays queued", file=sys.stderr)
-            with locked(queue):
-                entries, _ = _pick_due(queue, at)
-                left = _active_left(entries)
-            _drain_out(0, "studio_pitch", False, None, left)
+                  "studio pitch, not a post; backing it off", file=sys.stderr)
+            entries, _ = _record_on_entry(
+                queue, entry["id"], lambda live: _back_off(live, at))
+            _drain_out(0, "studio_pitch", False, None, _active_left(entries))
             return exit_corrupt
         if status == "ok" and result.get("dry_run"):
+            # Nothing was posted and the entry is not at fault, but
+            # leaving it due would retry the same entry every slot and
+            # block the queue: back it off without a refusal.
             print("post-queue: $TEENY_CLI do answered dry_run; nothing was "
-                  f"posted and {entry['id']} stays queued", file=sys.stderr)
+                  f"posted and {entry['id']} is backed off", file=sys.stderr)
+            entries, _ = _record_on_entry(
+                queue, entry["id"], lambda live: _back_off(live, at))
             _drain_out(0, None, False, None, _active_left(entries))
             return exit_corrupt or 1
         if status == "refused":
@@ -926,38 +1015,49 @@ def cmd_drain(flags, pos, at):
                 ok = write_pause(pfile, {"paused": True, "next_try": next_try,
                                          "seen_at": now, "rule": "x_paused",
                                          "source": source})
-                with locked(queue):
-                    entries, _ = _pick_due(queue, at)
-                    left = _active_left(entries)
-                _drain_out(0, "x_paused", True, next_try, left)
+                entries, _ = _record_on_entry(queue, entry["id"], _clear_claim)
+                _drain_out(0, "x_paused", True, next_try, _active_left(entries))
                 if not ok:
                     return 1
                 return exit_corrupt
             # The hand's daily-cap rule is `daily_cap`, not `cap`
-            # (posting_rules.check_daily_cap); a quote's gap is `quote_gap`,
-            # never this verb's. Anything else the hand refused (length, a
-            # link over budget, a hold, ...) is recorded as `other`: no retry
-            # move, so the next drain tries it again.
-            reason = {"gap": "gap", "daily_cap": "cap", "voice": "voice"}.get(rule, "other")
-            with locked(queue):
-                entries, live = _reread_entry(queue, entry["id"])
-                if live is not None and live.get("status") in ACTIVE_STATUSES:
+            # (posting_rules.check_daily_cap), and its link-budget rule
+            # `links` is also a not-today refusal: both take the `cap`
+            # path and retry at the next UTC day instead of parking after
+            # three 15-minute retries. A quote's gap is `quote_gap`, never
+            # this verb's. Anything else the hand refused (length, a hold,
+            # ...) is recorded as `other`.
+            reason = {"gap": "gap", "daily_cap": "cap", "links": "cap",
+                      "voice": "voice"}.get(rule, "other")
+            overflow = []
+            def refuse(live, reason=reason, at=at):
+                if live.get("status") in ACTIVE_STATUSES:
                     try:
                         _apply_refused(live, reason, at)
                     except OverflowError:
-                        print(f"post-queue: retry time for {reason!r} is out "
-                              "of range; " f"{entry['id']} stays queued",
-                              file=sys.stderr)
-                        return exit_corrupt or 1
-                    save_queue(queue, entries)
-                left = _active_left(entries)
-            _drain_out(0, reason, False, None, left)
+                        overflow.append(True)
+                        _clear_claim(live)
+                else:
+                    _clear_claim(live)
+            entries, _ = _record_on_entry(queue, entry["id"], refuse)
+            if overflow:
+                print(f"post-queue: retry time for {reason!r} is out "
+                      f"of range; {entry['id']} stays queued",
+                      file=sys.stderr)
+                return exit_corrupt or 1
+            _drain_out(0, reason, False, None, _active_left(entries))
             return exit_corrupt
-        # An error, or an ok answer with no post id and no refusal body: the
-        # post's outcome is unknown, so the entry stays queued and the pause
-        # file is left unchanged.
+        # An error, or an ok answer with no post id and no refusal body:
+        # the post may have gone out (the hand raises rather than resend
+        # when the provider accepts without an id), so the outcome is
+        # unknown: the claim stays, the entry leaves automatic selection
+        # until reconciled, and the pause file is left unchanged.
         print(f"post-queue: $TEENY_CLI do failed with no refusal body "
-              f"(status {status!r}); {entry['id']} stays queued", file=sys.stderr)
+              f"(status {status!r}); {entry['id']}'s outcome is unknown "
+              "and it stays claimed", file=sys.stderr)
+        entries, _ = _record_on_entry(
+            queue, entry["id"],
+            lambda live: live.__setitem__("unknown_at", fmt_time(at)))
         _drain_out(0, None, False, None, _active_left(entries))
         return exit_corrupt or 1
 
