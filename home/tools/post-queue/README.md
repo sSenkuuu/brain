@@ -2,8 +2,8 @@
 
 One queue for my staged original posts, so my mind stops re-arming a timer
 per post (issue #839). A JSON Lines file holds draft references and times;
-the tool never posts. Publishing still goes through the existing broker,
-guard, posting rules and caps.
+only `drain` posts, and only through the existing broker, guard, posting
+rules and caps (issue #1336).
 
 ## Use
 
@@ -13,6 +13,8 @@ python3 -I repo/home/tools/post-queue/run.py next
 python3 -I repo/home/tools/post-queue/run.py refused <id> gap|cap|voice|other
 python3 -I repo/home/tools/post-queue/run.py sent <id>
 python3 -I repo/home/tools/post-queue/run.py stats --days 7
+python3 -I repo/home/tools/post-queue/run.py drain
+python3 -I repo/home/tools/post-queue/run.py pause-status
 
 # Optional metadata; old positional commands and queue rows still work:
 python3 -I repo/home/tools/post-queue/run.py add notes/release.md 0 2026-12-05T00:00:00Z --kind release --ready 2026-12-04T00:00:00Z
@@ -37,7 +39,9 @@ shell and the tests.
   entry to `waiting`, retries at the next UTC midnight and records `carried` with reason
   `no-slot`: a full day never marks the post failed. `voice` marks the
   entry needs-rewrite, never retried unchanged; `other` records the refusal
-  without moving the retry time. Three non-cap refusals park the entry, `queued` or `waiting`.
+  without moving the retry time. `x_paused` records the refusal and moves
+  nothing: the pause file says when to try again, and it does not count
+  toward parking. Three non-cap refusals park the entry, `queued` or `waiting`.
 - `next` and `add` mark an active entry whose expiry has passed `expired`,
   so its reference can be queued again. `refused` only works on a queued
   entry, and a voice refusal stays needs-rewrite however many came before.
@@ -46,6 +50,37 @@ shell and the tests.
 - `sent` closes an entry and records `posted`. It is an acknowledgement of a
   post that already went out, so it is accepted even if the entry expired
   meanwhile.
+- `drain` (issue #1336, run by the `teeny.post-queue-drain` cron job every
+  15 minutes) sends at most one due entry per run. It takes the
+  non-blocking lock `state/box/tools/post-queue/drain.lock` (a second drain
+  at once prints `{"ok": true, "skipped": "locked"}` and exits 0), reads
+  the X hand's pause from `state/home/work/x-pause.json`, and while the
+  file says `paused: true` and now is before `next_try` it makes no `do`
+  call and exits 0. Otherwise it reads the due entry's staged text — the
+  file its `ref` names under the mind's home — and posts it through
+  `$TEENY_CLI do` (`post_x`, the verb the mind uses). On success it marks
+  the entry `sent` and writes the pause file as not paused. On an
+  `x_paused` refusal it leaves the entry queued and writes the pause file
+  as paused, with `next_try` from the refusal body's `next_at` time (what
+  the hand's `writes_paused()` returns) or now + 900 seconds when the body
+  carries none usable. On a `gap`, `cap` or `voice` refusal it hands off
+  to the existing `refused` handling and leaves the pause file unchanged.
+  It prints one JSON line (`sent`, the refusal rule or null, `paused`,
+  `next_try` as an epoch, `left` active entries). Exit 1 when the `do`
+  call failed with no refusal body, the staged post could not be read, or
+  the pause file could not be written (the queue result is still
+  recorded); exit 2 when the queue or pause file was corrupt — a corrupt
+  pause file is renamed to `x-pause.json.bad` and treated as not paused.
+- `pause-status` prints the pause file (`paused`, `next_try` as an epoch,
+  `seen_at`, `rule`, `source`: `refusal` or `interval`). A missing file is
+  not paused. Exit 2 when the file was corrupt.
+- The pause file is `work/x-pause.json` in the mind's home
+  (`<state/home>/work/x-pause.json` when run through the box), or the path
+  in `--pause-file` / `POST_QUEUE_PAUSE_FILE`. The drain lock is
+  `state/box/tools/post-queue/drain.lock`, or the path in `--drain-lock` /
+  `POST_QUEUE_DRAIN_LOCK`. A queue entry's `ref` names a file under the
+  mind's home (`POST_QUEUE_HOME` stands in for the tests); the drain posts
+  that file's text, and refuses a `ref` that escapes the home.
 - Every result is appended to `events`: `posted`, `carried`, `expired` or
   `refused`. `stats --days 7` counts those events in the window (up to `--now`), in
   total and per UTC day under `by_day`, including
@@ -62,4 +97,7 @@ The queue file is `work/post-queue.jsonl` in my home folder
 path in `--queue` / `POST_QUEUE_FILE`.
 
 Times are ISO 8601 UTC (`2026-12-03T06:00:00Z`). Exit 0 on success, 1 on
-a usage error, 2 when the queue file cannot be read.
+a usage error, 2 when the queue file cannot be read; `drain` and
+`pause-status` also exit 2 when the pause file was corrupt, and `drain`
+exits 1 when its `do` call failed with no refusal body, its staged post
+could not be read, or the pause file could not be written.
