@@ -7,9 +7,11 @@ goes through the existing broker, guard, posting rules and caps.
 
     python3 run.py add <ref> [priority] [expiry]
     python3 run.py next [--now <time>]
-    python3 run.py refused <id> [--reason gap|cap|voice|other]
+    python3 run.py refused <id> [--reason gap|cap|voice|x_paused|other]
     python3 run.py sent <id>
     python3 run.py stats [--since <time> | --days N]
+    python3 run.py drain [--now <time>]
+    python3 run.py pause-status
 
 `add` also accepts `--kind release|show|news|thought` (default `thought`),
 `--ready <time>` and `--expires <time>`. Old positional arguments and old
@@ -45,6 +47,16 @@ Rules (issue #839):
   refusal without moving the retry time. Three non-cap refusals park the
   entry, whether it is `queued` or `waiting`.
 - `sent` closes an entry and records `posted`.
+- `drain` sends at most one due entry per run (issue #1336): it reads the
+  X hand's pause from `state/home/work/x-pause.json` and skips the run
+  while the pause is active; otherwise it posts the due entry's staged
+  text through `$TEENY_CLI do` (`post_x`, the verb the mind uses) and
+  marks it `sent` on success. An `x_paused` refusal leaves the entry
+  queued and writes the pause file; a `gap`, `cap` or `voice` refusal
+  goes to the existing `refused` handling. It takes the non-blocking
+  lock `state/box/tools/post-queue/drain.lock`, so a second drain at
+  once prints `{"ok": true, "skipped": "locked"}` and exits 0.
+- `pause-status` prints the pause file.
 - Every result is appended to `events`: `posted`, `carried`, `expired` or
   `refused`. `stats --days 7` counts those events in the window, including
   `no_slot_refused` separately. `no_slot_lost` counts final expiry/refusal
@@ -52,7 +64,12 @@ Rules (issue #839):
   the longest completed wait. Legacy entries without events still load.
 
 Exit codes: 0 on success, 1 on a usage error (unknown id, bad reason, bad
-time), 2 when the queue file cannot be read.
+time) or when a `drain` run could not post (its `do` call failed with no
+refusal body, its staged post could not be read, or the pause file could
+not be written), 2 when the queue file cannot be read, or when the pause
+file was corrupt and was set aside as `.bad`. A `drain` run prints one JSON
+line: `{"ok": true, "sent": 0|1, "refused": <rule>|null, "paused": bool,
+"next_try": <epoch>|null, "left": <active entries>}`.
 """
 import contextlib
 import datetime
@@ -60,13 +77,26 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import uuid
 
 GAP_RETRY = datetime.timedelta(hours=6)
 STALE_WINDOW = datetime.timedelta(hours=24)
 PARK_AFTER_REFUSALS = 3
-REASONS = ("gap", "cap", "voice", "other")
+REASONS = ("gap", "cap", "voice", "other", "x_paused")
+#: The X-original verb the mind uses today (`bin/teeny do '{"do": "post_x",
+#: "text": "..."}'`, brain/agents/mind.md). Read from the code, not from
+#: `$TEENY_CLI do --help`: confirm it still holds before relying on it.
+X_POST_VERB = "post_x"
+#: One drain interval: the fallback next-try when an `x_paused` refusal
+#: carries no usable next-try time (issue #1336: no backoff ladder of its
+#: own, so it never disagrees with the hand's 1-hour cap).
+PAUSE_INTERVAL = 900.0
+#: Seconds a `$TEENY_CLI do` call may take inside a drain. The box kills a
+#: tool run at BOX_TIMEOUT_SECS (240 by default, at most 270), so the drain
+#: must leave time to record the result after the call.
+DO_TIMEOUT = 180
 KINDS = ("release", "show", "news", "thought")
 RESULTS = ("posted", "carried", "expired", "refused")
 ACTIVE_STATUSES = ("queued", "waiting")
@@ -114,13 +144,55 @@ def next_utc_day(at):
     return (at + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def default_queue_path():
+def _work_base():
+    """The mind's shared `work/` folder: beside `bin/` under the home the
+    broker's client names, or `work/` where the tool runs standalone."""
     cli = os.environ.get("TEENY_CLI")
     if cli:
-        base = os.path.normpath(os.path.join(os.path.dirname(cli), "..", "work"))
+        return os.path.normpath(os.path.join(os.path.dirname(cli), "..", "work"))
+    return "work"
+
+
+def default_queue_path():
+    return os.path.join(_work_base(), "post-queue.jsonl")
+
+
+def default_pause_path():
+    """The X hand's pause, as the drain reads and writes it (issue #1336):
+    `state/home/work/x-pause.json`."""
+    return os.path.join(_work_base(), "x-pause.json")
+
+
+def default_drain_lock_path():
+    """The drain's own lock: `state/box/tools/post-queue/drain.lock`."""
+    cli = os.environ.get("TEENY_CLI")
+    if cli:
+        base = os.path.normpath(os.path.join(
+            os.path.dirname(cli), "..", "..", "box", "tools", "post-queue"))
     else:
-        base = "work"
-    return os.path.join(base, "post-queue.jsonl")
+        base = os.getcwd()
+    return os.path.join(base, "drain.lock")
+
+
+def pause_path(flags):
+    return (flags.get("pause-file") or os.environ.get("POST_QUEUE_PAUSE_FILE")
+            or default_pause_path())
+
+
+def drain_lock_path(flags):
+    return (flags.get("drain-lock") or os.environ.get("POST_QUEUE_DRAIN_LOCK")
+            or default_drain_lock_path())
+
+
+def home_dir():
+    """The mind's home, which a queue entry's `ref` names a file under
+    (`notes/release.md`). The tests stand in with POST_QUEUE_HOME."""
+    cli = os.environ.get("TEENY_CLI")
+    if os.environ.get("POST_QUEUE_HOME"):
+        return os.environ["POST_QUEUE_HOME"]
+    if cli:
+        return os.path.normpath(os.path.join(os.path.dirname(cli), ".."))
+    return os.getcwd()
 
 
 def _is_entry(row):
@@ -214,6 +286,179 @@ def locked(path):
         os.close(fd)
 
 
+@contextlib.contextmanager
+def drain_lock(path):
+    """The drain's own lock, non-blocking: yields True when this run holds
+    it, False when another drain does (that run prints `skipped: locked`
+    and exits 0). A lock file that cannot be created is a write failure,
+    so it raises SystemExit(1), never a skip."""
+    parent = os.path.dirname(path)
+    try:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except (OSError, ValueError) as e:
+        print(f"post-queue: cannot lock {path}: {e}", file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = True
+    except BlockingIOError:
+        held = False
+    try:
+        yield held
+    finally:
+        os.close(fd)
+
+
+def _set_aside_corrupt(path, why):
+    """A pause file that cannot be trusted is renamed to `.bad` (issue
+    #1336: corrupt JSON is set aside, X is treated as not paused)."""
+    print(f"post-queue: corrupt pause file {path}: {why}", file=sys.stderr)
+    if not os.path.isfile(path):
+        return
+    try:
+        os.replace(path, path + ".bad")
+    except OSError as exc:
+        print(f"post-queue: cannot set aside corrupt pause file {path}: {exc}",
+              file=sys.stderr)
+
+
+def _pause_default():
+    return {"paused": False, "next_try": None, "seen_at": None,
+            "rule": None, "source": None}
+
+
+def read_pause(path):
+    """The pause file as a dict, and whether it was corrupt and set aside.
+    A missing file is not paused. A file that is not a JSON object, or
+    whose `paused` is not a boolean or `next_try` not a number or null,
+    is corrupt the same way unreadable JSON is."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return _pause_default(), False
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+        _set_aside_corrupt(path, e)
+        return _pause_default(), True
+    if not isinstance(raw, dict):
+        _set_aside_corrupt(path, "not a JSON object")
+        return _pause_default(), True
+    if raw.get("paused") is not None and not isinstance(raw.get("paused"), bool):
+        _set_aside_corrupt(path, "'paused' is not true or false")
+        return _pause_default(), True
+    next_try = raw.get("next_try")
+    if next_try is not None and (isinstance(next_try, bool)
+                                 or not isinstance(next_try, (int, float))):
+        _set_aside_corrupt(path, "'next_try' is not a number or null")
+        return _pause_default(), True
+    state = _pause_default()
+    state.update({k: raw[k] for k in ("paused", "next_try", "seen_at", "rule", "source")
+                  if k in raw})
+    if state["seen_at"] is not None and (isinstance(state["seen_at"], bool)
+                                         or not isinstance(state["seen_at"], (int, float))):
+        state["seen_at"] = None
+    for key in ("rule", "source"):
+        if state[key] is not None and not isinstance(state[key], str):
+            state[key] = None
+    return state, False
+
+
+def write_pause(path, state):
+    """Write the pause file whole, by rename. True, or False (logged) when
+    it could not be written: the caller records the queue result first,
+    then exits 1."""
+    parent = os.path.dirname(path)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except (OSError, ValueError) as e:
+        with contextlib.suppress(OSError, ValueError):
+            os.unlink(tmp)
+        print(f"post-queue: cannot write {path}: {e}", file=sys.stderr)
+        return False
+    return True
+
+
+def pause_active(state, at):
+    """The pause is active when the file says `paused: true` and `now` is
+    before `next_try`. A paused file with no usable `next_try` is not
+    active: the hand refuses the call locally (publish.py:127) if X is
+    still paused, so the drain may try."""
+    if not state.get("paused"):
+        return False
+    next_try = state.get("next_try")
+    if not isinstance(next_try, (int, float)) or isinstance(next_try, bool):
+        return False
+    return at.timestamp() < float(next_try)
+
+
+def refusal_next_try(result, at):
+    """The next-try time an `x_paused` refusal carries, as an epoch, and
+    where it came from. The hand's refusal body carries it in `next_at`
+    (an ISO time: hands/lib/teeny_hands/x/client.py, `XPaused.detail`).
+    No next-try, a non-numeric one, or one in the past: `now + 900`, with
+    source `interval`."""
+    raw = result.get("next_at") if isinstance(result, dict) else None
+    when = None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        when = float(raw)
+    elif isinstance(raw, str):
+        dt = parse_time(raw)
+        if dt is not None:
+            when = dt.timestamp()
+        else:
+            try:
+                when = float(raw)
+            except ValueError:
+                when = None
+    now = at.timestamp()
+    if when is not None and when > now:
+        return when, "refusal"
+    return now + PAUSE_INTERVAL, "interval"
+
+
+def read_ref_text(ref):
+    """A staged post's words: the file the queue entry's `ref` names, in
+    the mind's home. The ref is a path the mind wrote (`notes/release.md`),
+    never the text itself: the queue stores draft references, and the mind
+    posts a due entry by reading its file. Returns the stripped text, or
+    None (logged) when it cannot be read, is empty, or escapes the home."""
+    if not isinstance(ref, str) or not ref:
+        return None
+    base = os.path.realpath(home_dir())
+    path = ref if os.path.isabs(ref) else os.path.join(home_dir(), ref)
+    full = os.path.realpath(path)
+    if full != base and not full.startswith(base + os.sep):
+        print(f"post-queue: staged post {ref!r} escapes the mind's home",
+              file=sys.stderr)
+        return None
+    try:
+        with open(full, "r", encoding="utf-8") as f:
+            text = f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"post-queue: cannot read staged post {ref!r}: {e}", file=sys.stderr)
+        return None
+    if not text:
+        print(f"post-queue: staged post {ref!r} is empty", file=sys.stderr)
+        return None
+    return text
+
+
+def _call_do(cli, body, timeout=DO_TIMEOUT):
+    """One `$TEENY_CLI do` call: (returncode, stdout), the broker's JSON
+    answer. A small seam so the tests can stand in for the broker."""
+    proc = subprocess.run([cli, "do", json.dumps(body)],
+                          capture_output=True, text=True, encoding="utf-8",
+                          timeout=timeout)
+    return proc.returncode, proc.stdout
+
+
 def record_result(entry, result, at, reason=None):
     """Append one immutable outcome; stats reads these events, not statuses."""
     event = {"result": result, "at": fmt_time(at)}
@@ -247,7 +492,8 @@ def split_flags(argv):
     while i < len(argv):
         arg = argv[i]
         if arg in ("--queue", "--now", "--reason", "--since", "--days",
-                   "--kind", "--ready", "--expires") and i + 1 < len(argv):
+                   "--kind", "--ready", "--expires", "--pause-file",
+                   "--drain-lock") and i + 1 < len(argv):
             if arg[2:] in flags:
                 raise ValueError(f"{arg} given twice")
             flags[arg[2:]] = argv[i + 1]
@@ -377,9 +623,47 @@ def cmd_next(flags, pos, at):
     return 0
 
 
+def _apply_refused(entry, reason, at):
+    """The queue change a refusal makes, without the load, save or print,
+    so the drain can record a refusal it saw from the broker. `x_paused`
+    records the refusal and moves nothing: the pause file, not the entry,
+    says when to try again, and a credit pause is not a defect in the draft,
+    so it does not count toward parking either (a `cap` refusal is already
+    exempt the same way). Raises OverflowError when the retry time is out
+    of range."""
+    retry_at = None
+    if reason in ("cap", "gap"):
+        retry_at = next_utc_day(at) if reason == "cap" else at + GAP_RETRY
+    entry.setdefault("refusals", []).append({"reason": reason, "at": fmt_time(at)})
+    entry["refusal_count"] = len(entry["refusals"])
+    if reason == "cap":
+        entry["status"] = "waiting"
+        entry["next_try"] = fmt_time(retry_at)
+        record_result(entry, "carried", at, "no-slot")
+    else:
+        record_result(entry, "refused", at, reason)
+        if reason == "gap":
+            entry["next_try"] = fmt_time(retry_at)
+        elif reason == "voice":
+            entry["status"] = "needs-rewrite"
+            entry["next_try"] = None
+    non_cap = sum(1 for r in entry["refusals"]
+                  if r.get("reason") not in ("cap", "x_paused"))
+    if non_cap >= PARK_AFTER_REFUSALS and entry["status"] in ACTIVE_STATUSES:
+        entry["status"] = "parked"
+        entry["next_try"] = None
+
+
+def _mark_sent(entry, at):
+    """Close an entry as posted, without the load, save or print."""
+    entry["status"] = "sent"
+    entry["next_try"] = None
+    record_result(entry, "posted", at)
+
+
 def cmd_refused(flags, pos, at):
     if not pos:
-        return fail("usage: refused <id> [--reason gap|cap|voice|other]")
+        return fail("usage: refused <id> [--reason gap|cap|voice|x_paused|other]")
     entry_id = pos[0]
     if "reason" in flags and len(pos) > 1:
         return fail("give the reason either positionally or with --reason, not both")
@@ -397,29 +681,10 @@ def cmd_refused(flags, pos, at):
     if entry.get("status") == "expired":
         save_queue(path, entries)
         return fail(f"entry {entry_id!r} expired before the refusal was recorded")
-    retry_at = None
-    if reason in ("cap", "gap"):
-        try:
-            retry_at = next_utc_day(at) if reason == "cap" else at + GAP_RETRY
-        except OverflowError:
-            return fail(f"retry time for {reason!r} is out of range")
-    entry.setdefault("refusals", []).append({"reason": reason, "at": fmt_time(at)})
-    entry["refusal_count"] = len(entry["refusals"])
-    if reason == "cap":
-        entry["status"] = "waiting"
-        entry["next_try"] = fmt_time(retry_at)
-        record_result(entry, "carried", at, "no-slot")
-    else:
-        record_result(entry, "refused", at, reason)
-        if reason == "gap":
-            entry["next_try"] = fmt_time(retry_at)
-        elif reason == "voice":
-            entry["status"] = "needs-rewrite"
-            entry["next_try"] = None
-    non_cap = sum(1 for r in entry["refusals"] if r.get("reason") != "cap")
-    if non_cap >= PARK_AFTER_REFUSALS and entry["status"] in ACTIVE_STATUSES:
-        entry["status"] = "parked"
-        entry["next_try"] = None
+    try:
+        _apply_refused(entry, reason, at)
+    except OverflowError:
+        return fail(f"retry time for {reason!r} is out of range")
     save_queue(path, entries)
     print(json.dumps({"entry": entry}, sort_keys=True))
     return 0
@@ -438,9 +703,7 @@ def cmd_sent(flags, pos, at):
     # when the entry expired meanwhile; expiry only limits what `next` returns.
     if entry.get("status") not in ACTIVE_STATUSES + ("expired",):
         return fail(f"entry {entry_id!r} is {entry.get('status')}, not active")
-    entry["status"] = "sent"
-    entry["next_try"] = None
-    record_result(entry, "posted", at)
+    _mark_sent(entry, at)
     save_queue(path, entries)
     print(json.dumps({"entry": entry}, sort_keys=True))
     return 0
@@ -525,12 +788,207 @@ def cmd_stats(flags, pos, at):
     return 0
 
 
+def _active_left(entries):
+    return sum(1 for e in entries if e.get("status") in ACTIVE_STATUSES)
+
+
+def _drain_out(sent, refused, paused, next_try, left, skipped=None):
+    out = {"ok": True, "sent": sent, "refused": refused, "paused": paused,
+           "next_try": next_try, "left": left}
+    if skipped is not None:
+        out["skipped"] = skipped
+    print(json.dumps(out, sort_keys=True))
+
+
+def _pick_due(path, at):
+    """The entry `next` would return, under the queue lock, with expired
+    entries closed first. Returns (entries, entry or None)."""
+    entries = load_queue(path)
+    if close_expired(entries, at):
+        save_queue(path, entries)
+    due = [e for e in entries if is_due(e, at)]
+    due.sort(key=lambda e: next_score(e, at))
+    return entries, due[0] if due else None
+
+
+def _reread_entry(path, entry_id):
+    """The queue as it stands now, and one entry by id (or None). The drain
+    re-reads before it records a `do` result: the mind may have acted on
+    the entry while the call was under way."""
+    entries = load_queue(path)
+    entry = next((e for e in entries if e.get("id") == entry_id), None)
+    return entries, entry
+
+
+def cmd_drain(flags, pos, at):
+    """Send at most one due staged post (issue #1336). In order: the drain
+    lock, the pause file, the due entry, one `$TEENY_CLI do` call, then the
+    record. The queue lock is held only around each read-change-write, never
+    across the `do` call, so the mind's `next` is not stalled by a post.
+    Exit 2 wins when the pause file was corrupt this run (it was set aside);
+    otherwise 1 when the post did not go out and no refusal body explains
+    why, or the pause file could not be written; else 0."""
+    if pos:
+        return fail("usage: drain takes no arguments")
+    queue = flags.get("queue") or os.environ.get("POST_QUEUE_FILE") or default_queue_path()
+    pfile = pause_path(flags)
+    lock_file = drain_lock_path(flags)
+    now = at.timestamp()
+    with drain_lock(lock_file) as held:
+        if not held:
+            print(json.dumps({"ok": True, "skipped": "locked"}, sort_keys=True))
+            return 0
+        pause, corrupt = read_pause(pfile)
+        exit_corrupt = 2 if corrupt else 0
+        if pause_active(pause, at):
+            with locked(queue):
+                entries, _ = _pick_due(queue, at)
+                left = _active_left(entries)
+            _drain_out(0, None, True, float(pause["next_try"]), left,
+                       skipped="x_paused")
+            return 0
+        with locked(queue):
+            entries, entry = _pick_due(queue, at)
+        if entry is None:
+            _drain_out(0, None, False, None, _active_left(entries))
+            return exit_corrupt
+        text = read_ref_text(entry["ref"])
+        if text is None:
+            print(f"post-queue: drain left {entry['id']} queued: its staged "
+                  "post could not be read", file=sys.stderr)
+            _drain_out(0, None, False, None, _active_left(entries))
+            return exit_corrupt or 1
+        cli = os.environ.get("TEENY_CLI", "bin/teeny")
+        try:
+            # The broker client's exit code (0 ok, 2 refused, 1 error) says
+            # the same as the answer's `status`, so only the JSON is read.
+            _, stdout = _call_do(cli, {"do": X_POST_VERB, "text": text})
+        except subprocess.TimeoutExpired:
+            print(f"post-queue: $TEENY_CLI do timed out after {DO_TIMEOUT}s; "
+                  f"{entry['id']} stays queued", file=sys.stderr)
+            _drain_out(0, None, False, None, _active_left(entries))
+            return exit_corrupt or 1
+        except OSError as exc:
+            print(f"post-queue: cannot run $TEENY_CLI do: {exc}; "
+                  f"{entry['id']} stays queued", file=sys.stderr)
+            _drain_out(0, None, False, None, _active_left(entries))
+            return exit_corrupt or 1
+        try:
+            answer = json.loads(stdout)
+        except (ValueError, RecursionError):
+            print("post-queue: $TEENY_CLI do answered unreadable JSON; "
+                  f"{entry['id']} stays queued", file=sys.stderr)
+            _drain_out(0, None, False, None, _active_left(entries))
+            return exit_corrupt or 1
+        if not isinstance(answer, dict):
+            print("post-queue: $TEENY_CLI do answered unreadable JSON; "
+                  f"{entry['id']} stays queued", file=sys.stderr)
+            _drain_out(0, None, False, None, _active_left(entries))
+            return exit_corrupt or 1
+        status = answer.get("status")
+        result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+        if status == "ok" and isinstance(result.get("id"), str) and "filed" not in answer:
+            # Sent. Record the queue result first, then the pause file: a
+            # pause file that cannot be written still leaves the post
+            # recorded, and exits 1 so the cron receipt shows it.
+            with locked(queue):
+                entries, live = _reread_entry(queue, entry["id"])
+                if live is not None and live.get("status") in ACTIVE_STATUSES:
+                    _mark_sent(live, at)
+                    save_queue(queue, entries)
+                left = _active_left(entries)
+            ok = write_pause(pfile, {"paused": False, "next_try": None,
+                                     "seen_at": now, "rule": None,
+                                     "source": None})
+            _drain_out(1, None, False, None, left)
+            if not ok:
+                return 1
+            return exit_corrupt
+        if status == "ok" and "filed" in answer:
+            # Filed as a studio pitch (STUDIO=1), not posted: the post never
+            # went out, so the entry stays queued and nothing is marked.
+            print(f"post-queue: $TEENY_CLI do filed {entry['id']} as a "
+                  "studio pitch, not a post; it stays queued", file=sys.stderr)
+            with locked(queue):
+                entries, _ = _pick_due(queue, at)
+                left = _active_left(entries)
+            _drain_out(0, "studio_pitch", False, None, left)
+            return exit_corrupt
+        if status == "ok" and result.get("dry_run"):
+            print("post-queue: $TEENY_CLI do answered dry_run; nothing was "
+                  f"posted and {entry['id']} stays queued", file=sys.stderr)
+            _drain_out(0, None, False, None, _active_left(entries))
+            return exit_corrupt or 1
+        if status == "refused":
+            rule = result.get("rule")
+            if rule == "x_paused":
+                next_try, source = refusal_next_try(result, at)
+                ok = write_pause(pfile, {"paused": True, "next_try": next_try,
+                                         "seen_at": now, "rule": "x_paused",
+                                         "source": source})
+                with locked(queue):
+                    entries, _ = _pick_due(queue, at)
+                    left = _active_left(entries)
+                _drain_out(0, "x_paused", True, next_try, left)
+                if not ok:
+                    return 1
+                return exit_corrupt
+            # The hand's daily-cap rule is `daily_cap`, not `cap`
+            # (posting_rules.check_daily_cap); a quote's gap is `quote_gap`,
+            # never this verb's. Anything else the hand refused (length, a
+            # link over budget, a hold, ...) is recorded as `other`: no retry
+            # move, so the next drain tries it again.
+            reason = {"gap": "gap", "daily_cap": "cap", "voice": "voice"}.get(rule, "other")
+            with locked(queue):
+                entries, live = _reread_entry(queue, entry["id"])
+                if live is not None and live.get("status") in ACTIVE_STATUSES:
+                    try:
+                        _apply_refused(live, reason, at)
+                    except OverflowError:
+                        print(f"post-queue: retry time for {reason!r} is out "
+                              "of range; " f"{entry['id']} stays queued",
+                              file=sys.stderr)
+                        return exit_corrupt or 1
+                    save_queue(queue, entries)
+                left = _active_left(entries)
+            _drain_out(0, reason, False, None, left)
+            return exit_corrupt
+        # An error, or an ok answer with no post id and no refusal body: the
+        # post's outcome is unknown, so the entry stays queued and the pause
+        # file is left unchanged.
+        print(f"post-queue: $TEENY_CLI do failed with no refusal body "
+              f"(status {status!r}); {entry['id']} stays queued", file=sys.stderr)
+        _drain_out(0, None, False, None, _active_left(entries))
+        return exit_corrupt or 1
+
+
+def cmd_pause_status(flags, pos, at):
+    """Print the pause file. Exits 0, or 2 when the file was corrupt (it
+    was set aside as `.bad`). A missing file is not paused."""
+    if pos:
+        return fail("usage: pause-status takes no arguments")
+    pause, corrupt = read_pause(pause_path(flags))
+    if corrupt:
+        return 2
+    seen_at = pause.get("seen_at")
+    if not isinstance(seen_at, (int, float)) or isinstance(seen_at, bool):
+        seen_at = at.timestamp()
+    print(json.dumps({"paused": bool(pause.get("paused")),
+                      "next_try": pause.get("next_try"),
+                      "seen_at": seen_at,
+                      "rule": pause.get("rule"),
+                      "source": pause.get("source")}, sort_keys=True))
+    return 0
+
+
 COMMANDS = {
     "add": cmd_add,
     "next": cmd_next,
     "refused": cmd_refused,
     "sent": cmd_sent,
     "stats": cmd_stats,
+    "drain": cmd_drain,
+    "pause-status": cmd_pause_status,
 }
 
 
@@ -541,7 +999,8 @@ def main(argv=None):
     except ValueError as e:
         return fail(str(e))
     if not pos or pos[0] not in COMMANDS:
-        print("usage: post-queue <add|next|refused|sent|stats> ...", file=sys.stderr)
+        print("usage: post-queue <add|next|refused|sent|stats|drain|pause-status> ...",
+              file=sys.stderr)
         return 1
     command = pos[0]
     # A flag that belongs to another command is a mistyped command, not
@@ -549,7 +1008,9 @@ def main(argv=None):
     # entry and `next --kind release` answered as if unfiltered.
     allowed = {"add": {"kind", "ready", "expires"}, "next": set(),
                "refused": {"reason"}, "sent": set(),
-               "stats": {"since", "days"}}[command] | {"queue", "now"}
+               "stats": {"since", "days"},
+               "drain": {"pause-file", "drain-lock"},
+               "pause-status": {"pause-file"}}[command] | {"queue", "now"}
     for flag in flags:
         if flag not in allowed:
             return fail(f"--{flag} does not belong to {command}")
@@ -557,7 +1018,8 @@ def main(argv=None):
     # not a word to discard: `sent <id> later` used to close the entry
     # and `add <ref> 0 <expiry> urgent` queued it, both looking like
     # they had done what was asked.
-    most = {"add": 3, "next": 1, "refused": 2, "sent": 1, "stats": 1}[command]
+    most = {"add": 3, "next": 1, "refused": 2, "sent": 1, "stats": 1,
+            "drain": 0, "pause-status": 0}[command]
     if len(pos) - 1 > most:
         return fail(f"{command} takes at most {most} argument(s), got {pos[most + 1]!r} extra")
     # A value named twice is refused before the queue lock is taken, so
@@ -579,6 +1041,12 @@ def main(argv=None):
         return fail(f"bad --now time {flags['now']!r}")
     if at is None:
         at = now_utc()
+    # `drain` takes its own locks (the non-blocking drain lock, then the
+    # queue lock around each read-change-write, never across the `do`
+    # call); `pause-status` touches no queue. The rest run under the queue
+    # lock, as before.
+    if command in ("drain", "pause-status"):
+        return COMMANDS[command](flags, pos[1:], at)
     path = flags.get("queue") or os.environ.get("POST_QUEUE_FILE") or default_queue_path()
     with locked(path):
         return COMMANDS[command](flags, pos[1:], at)
