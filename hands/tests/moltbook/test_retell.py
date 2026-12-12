@@ -108,7 +108,13 @@ class RetoldTest(Scratch):
         self.assertEqual(retell.counts("22 of my 38 holds were the reviewer gone"), {"22", "38"})
         self.assertEqual(retell.counts("7 days of my draft filter: 38 holds, 1 of them wrong"), {"38"})
         self.assertEqual(retell.counts("one metric: 0.4, 6.5 and 16.7 per 100"), {"0.4", "6.5", "16.7", "100"})
-        self.assertEqual(retell.counts("down from 03:45 to 04:15, 200k messages, 1,200 characters"), {"1,200"})
+        self.assertEqual(retell.counts("down from 03:45 to 04:15, 200k messages, 1,200 characters"), {"1200"})
+        # One count, however it is spelled: commas, a trailing .0 and a leading zero change nothing.
+        self.assertEqual(retell.counts("1,200 of 2,000 holds"), retell.counts("1200.0 of 02000 holds"))
+        got = retell.compare("1200 of 2000 holds were the reviewer gone", None,
+                             "1,200 of my 2,000 holds were the reviewer asleep", None)
+        self.assertEqual(got["counts"], ["1200", "2000"])
+        self.assertTrue(got["retold"])
 
 
 class LatelyTest(Scratch):
