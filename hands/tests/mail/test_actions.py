@@ -186,6 +186,9 @@ class CodesTest(Scratch):
         self.assertEqual(codes.find_codes("Your verification code is 1234 5678"), [])
         self.assertEqual(codes.find_codes("Your verification code is 123 4567"), [])
         self.assertEqual(codes.find_codes("Your one-time code: 123 456"), ["123456"])
+        # A digit across a line break is not part of the number.
+        self.assertEqual(codes.find_codes("Your verification code is 123456\n2 people"), ["123456"])
+        self.assertEqual(codes.find_codes("2026\n123456 is your verification code"), ["123456"])
 
     def test_links_only_on_the_allowlist(self):
         out = codes.extract("Verify your account: https://www.moltbook.com/verify/abc or https://evil.example/verify")
