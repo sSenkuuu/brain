@@ -111,7 +111,8 @@ class CliTest(unittest.TestCase):
         # NaN/Infinity are not JSON; printed back they reach the draft
         # message as bare tokens the core cannot read.
         for body in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}',
-                     '{"a": [1, NaN]}', "not json"):
+                     '{"a": [1, NaN]}', '{"a": 1e999}', '{"a": -1e999}',
+                     '{"a": [1, 2e308]}', "not json"):
             done = self.run_cli(["20000"], body)
             self.assertEqual(done.returncode, 2, body)
             self.assertEqual(done.stdout, "", body)
