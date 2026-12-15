@@ -106,7 +106,7 @@ class ServeOneTest(unittest.TestCase):
         # float() cannot read (or a NaN, or a negative count) raised out of
         # serve_one with no result written and the runner stopped. The job
         # is answered with why it did not run instead.
-        for n, timeout in enumerate(("soon", float("nan"), -5, True)):
+        for n, timeout in enumerate(("soon", float("nan"), -5, True, 0, False, 0.0)):
             with self.subTest(timeout=timeout):
                 job_id = f"job{n}"
                 self.leave(job_id, {"id": job_id, "args": [], "timeout": timeout})
