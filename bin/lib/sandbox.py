@@ -376,7 +376,7 @@ def serve_one(jobs: Path, work: Path, reap: bool = False, drop: Drop | None = No
         else:
             if drop:
                 drop.own(copy)
-            raw_timeout = job.get("timeout") or 300
+            raw_timeout = job.get("timeout", 300)
             try:
                 timeout = float(raw_timeout)
             except (TypeError, ValueError, OverflowError):
