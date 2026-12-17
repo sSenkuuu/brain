@@ -11,14 +11,25 @@ MAX_CHARS = 300
 
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
 #: A bare domain carrying a path, query or fragment is the same URL
-#: without its scheme (or its www): example.com/reset?token=... left
-#: the token standing, since only a scheme made _URL match and a
-#: short token is no key _KEYISH takes. The TLD list keeps a file
-#: name (notes.md/today) or a version (2.0/com) from reading as one.
+#: without its scheme (or its www): example.com/reset?token=abc123
+#: left the token standing, since only a scheme made _URL match and
+#: a short token is no key _KEYISH takes. Any alphabetic TLD counts
+#: (gov, edu, fr, museum, ...), with an optional trailing dot, and a
+#: bare IPv4 host or localhost the same; an address or userinfo
+#: prefix goes with it, so jane.doe@example.com/reset leaves no
+#: mailbox name behind either. The file-extension list keeps a file
+#: name (notes.md/today, data.json/today) or a version (2.0/com)
+#: from reading as one.
 _BARE_URL = re.compile(
-    r"\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+"
-    r"(?:com|net|org|io|ai|co|dev|app|xyz|me|gg|sh|site|online|link|"
-    r"info|biz|tv|cc|to|us|uk|id|au|de|jp|in)(?::\d+)?[/?#]\S*",
+    r"\b(?:[\w.%+-]+(?::[^\s/@]+)?@)*"
+    r"(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+"
+    r"(?!(?:md|txt|pdf|py|js|ts|jsx|tsx|json|toml|ya?ml|html?|css|"
+    r"png|jpe?g|gif|svg|webp|ico|zip|tar|gz|bz2|xz|csv|tsv|xml|log|"
+    r"lock|rs|go|java|cpp|hpp|php|sql|db|env|cfg|ini|conf|bak|tmp)"
+    r"(?:\.|:|[/?#]))"
+    r"(?:[^\W\d_]{2,}|xn--[a-z0-9-]+)\.?"
+    r"|\d{1,3}(?:\.\d{1,3}){3}|localhost)"
+    r"(?::\d+)?[/?#]\S*",
     re.IGNORECASE)
 _HOST = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
 #: An email is an address too; chan/reads already took these out locally,
