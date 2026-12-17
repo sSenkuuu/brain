@@ -150,7 +150,8 @@ class DrainTest(unittest.TestCase):
         code, data, err = self.run_drain(fake)
         self.assertEqual(code, 0, err)
         self.assertEqual(data, {"left": 1, "next_try": epoch(T2), "ok": True,
-                                "paused": True, "refused": None, "sent": 0,
+                                "paused": True, "reconcile": [],
+                                "refused": None, "sent": 0,
                                 "skipped": "x_paused"})
         self.assertEqual(fake.calls, [])
         self.assertEqual(self.entries()[0]["status"], "queued")
@@ -352,16 +353,22 @@ class DrainTest(unittest.TestCase):
     # --- refusals --------------------------------------------------------------
 
     def test_gap_cap_voice_refusals_follow_the_existing_path(self):
-        # The hand's daily-cap rule is `daily_cap`, not `cap`.
+        # The hand's daily-cap rule is `daily_cap`, not `cap`. A gap
+        # refusal carries the next slot in `next_at`
+        # (posting_rules._too_soon): the entry waits until then, not a
+        # fixed 6 hours.
         cases = [
-            ("gap", "gap", {"status": "queued", "next_try": "2026-12-03T13:00:00Z"}),
-            ("daily_cap", "cap", {"status": "waiting", "next_try": "2026-12-04T00:00:00Z"}),
-            ("voice", "voice", {"status": "needs-rewrite", "next_try": None}),
+            ("gap", "gap", {"status": "queued", "next_try": "2026-12-03T11:30:00Z"},
+             {"next_at": "2026-12-03T11:30:00Z"}),
+            ("daily_cap", "cap", {"status": "waiting", "next_try": "2026-12-04T00:00:00Z"},
+             {}),
+            ("voice", "voice", {"status": "needs-rewrite", "next_try": None},
+             {}),
         ]
-        for rule, reason, want in cases:
+        for rule, reason, want, detail in cases:
             with self.subTest(rule=rule):
                 entry = self.add(self.write_draft("draft.md"))
-                fake = FakeDo([refused_answer(rule)])
+                fake = FakeDo([refused_answer(rule, **detail)])
                 code, data, err = self.run_drain(fake)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(data["sent"], 0)
@@ -370,8 +377,70 @@ class DrainTest(unittest.TestCase):
                 stored = self.entries()[0]
                 self.assertEqual(stored["status"], want["status"])
                 self.assertEqual(stored["next_try"], want["next_try"])
+                if rule == "gap":
+                    self.assertEqual(data["next_try"],
+                                     epoch("2026-12-03T11:30:00Z"))
                 self.assertFalse(Path(self.pause_file).exists())
                 Path(self.queue).unlink()
+
+    def test_gap_refusal_without_a_usable_next_at_retries_in_six_hours(self):
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([refused_answer("gap", next_at="not a time")])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["refused"], "gap")
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["next_try"], "2026-12-03T13:00:00Z")
+
+    def test_gap_refusals_never_park_three_queued_entries(self):
+        # A, B and C are queued and a post goes out at 07:00, so the
+        # hand's 5-hour gap refuses each of them in turn for timing
+        # alone. A posts at 12:00, B and C are refused again, B posts at
+        # 17:00, and C's third gap refusal must not park it: nothing was
+        # wrong with its text. It posts at 22:00.
+        a = self.add(self.write_draft("a.md", "post A"), priority="3")
+        b = self.add(self.write_draft("b.md", "post B"), priority="2")
+        c = self.add(self.write_draft("c.md", "post C"), priority="1")
+        slots = [
+            ("2026-12-03T07:00:00Z",
+             refused_answer("gap", next_at="2026-12-03T12:00:00Z")),
+            ("2026-12-03T07:15:00Z",
+             refused_answer("gap", next_at="2026-12-03T12:00:00Z")),
+            ("2026-12-03T07:30:00Z",
+             refused_answer("gap", next_at="2026-12-03T12:00:00Z")),
+            ("2026-12-03T12:00:00Z", ok_answer("111")),
+            ("2026-12-03T12:15:00Z",
+             refused_answer("gap", next_at="2026-12-03T17:00:00Z")),
+            ("2026-12-03T12:30:00Z",
+             refused_answer("gap", next_at="2026-12-03T17:00:00Z")),
+            ("2026-12-03T17:00:00Z", ok_answer("222")),
+            ("2026-12-03T17:15:00Z",
+             refused_answer("gap", next_at="2026-12-03T22:00:00Z")),
+        ]
+        fake = FakeDo([answer for _, answer in slots])
+        for now, _ in slots:
+            code, data, err = self.run_drain(fake, now=now)
+            self.assertEqual(code, 0, err)
+            for stored in self.entries():
+                self.assertNotEqual(stored["status"], "parked", stored)
+        self.assertEqual([call["text"] for call in fake.calls],
+                         ["post A", "post B", "post C", "post A",
+                          "post B", "post C", "post B", "post C"])
+        stored = {e["id"]: e for e in self.entries()}
+        self.assertEqual(stored[a["id"]]["status"], "sent")
+        self.assertEqual(stored[b["id"]]["status"], "sent")
+        self.assertEqual(stored[c["id"]]["status"], "queued")
+        self.assertEqual(stored[c["id"]]["next_try"],
+                         "2026-12-03T22:00:00Z")
+        self.assertEqual([r["reason"] for r in stored[c["id"]]["refusals"]],
+                         ["gap", "gap", "gap"])
+        fake = FakeDo([ok_answer("333")])
+        code, data, err = self.run_drain(fake, now="2026-12-03T22:00:00Z")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["sent"], 1)
+        stored = {e["id"]: e for e in self.entries()}
+        self.assertEqual(stored[c["id"]]["status"], "sent")
 
     def test_unknown_refusal_rule_is_recorded_as_other(self):
         entry = self.add(self.write_draft("draft.md"))
@@ -407,26 +476,42 @@ class DrainTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(fake.calls, [])
 
-    def test_judge_failed_hold_and_no_rule_refusal_back_off_like_gap(self):
-        # judge_failed: the judge could not judge, so retry later. A
-        # refusal with no rule likewise must not retry at the next slot.
-        cases = [
-            {"ok": False, "refused": "held", "hold_id": 7,
-             "judge_failed": True},
-            {"ok": False, "refused": "the hand said no"},
-        ]
-        for result in cases:
-            with self.subTest(result=result):
-                entry = self.add(self.write_draft("draft.md"))
-                fake = FakeDo([(2, {"status": "refused", "exit": 2,
-                                    "result": result, "reason": "no"})])
-                code, data, err = self.run_drain(fake)
-                self.assertEqual(code, 0, err)
-                stored = self.entries()[0]
-                self.assertEqual(stored["status"], "queued")
-                self.assertEqual(stored["next_try"], "2026-12-03T13:00:00Z")
-                self.assertNotIn("claimed_at", stored)
-                Path(self.queue).unlink()
+    def test_judge_failed_hold_parks_and_no_rule_refusal_backs_off(self):
+        # A judge_failed hold parks at once like any other hold: the
+        # guard's rescreen owns retrying the held text and can publish it
+        # itself, so the drain backing off and resending it hours later
+        # could post the same text twice. The hold id stays on the entry
+        # so the mind can find the hold. A refusal with no rule still
+        # backs off, so it does not retry at the next slot.
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(2, {"status": "refused", "exit": 2,
+                            "result": {"ok": False, "refused": "held",
+                                       "hold_id": 7,
+                                       "judge_failed": True},
+                            "reason": "held"})])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "parked")
+        self.assertIsNone(stored["next_try"])
+        self.assertEqual(stored["hold_id"], 7)
+        self.assertNotIn("claimed_at", stored)
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake, now=T2)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.calls, [])
+        Path(self.queue).unlink()
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([(2, {"status": "refused", "exit": 2,
+                            "result": {"ok": False,
+                                       "refused": "the hand said no"},
+                            "reason": "no"})])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 0, err)
+        stored = self.entries()[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["next_try"], "2026-12-03T13:00:00Z")
+        self.assertNotIn("claimed_at", stored)
 
     def test_studio_pitch_is_not_a_post(self):
         entry = self.add(self.write_draft("draft.md"))
@@ -534,6 +619,69 @@ class DrainTest(unittest.TestCase):
         self.assertNotIn("unknown_at", stored)
         code, data, _ = self.run_tool("next", "--now", T1)
         self.assertEqual(data["entry"]["id"], entry["id"])
+
+    def test_unknown_outcome_is_listed_for_reconciliation_every_run(self):
+        # The run that times out lists the entry, and so does every later
+        # run (the cron receipt is overwritten each slot, so the listing
+        # has to repeat) until the mind reconciles it.
+        entry = self.add(self.write_draft("draft.md"))
+        fake = FakeDo([subprocess.TimeoutExpired("do", 180)])
+        code, data, err = self.run_drain(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual([w["id"] for w in data["reconcile"]],
+                         [entry["id"]])
+        self.assertEqual(data["reconcile"][0]["ref"], "notes/draft.md")
+        self.assertIn("unknown_at", data["reconcile"][0])
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake, now=T2)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual([w["id"] for w in data["reconcile"]],
+                         [entry["id"]])
+        # Even a paused skip lists it: the pause does not reconcile it.
+        self.write_pause({"paused": True,
+                          "next_try": epoch("2026-12-03T13:00:00Z"),
+                          "seen_at": epoch(T2), "rule": "x_paused",
+                          "source": "refusal"})
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake, now=T2)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["skipped"], "x_paused")
+        self.assertEqual([w["id"] for w in data["reconcile"]],
+                         [entry["id"]])
+        Path(self.pause_file).unlink()
+        code, data, _ = self.run_tool("sent", entry["id"], "--now", T2)
+        self.assertEqual(code, 0, data)
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake, now=T2)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["reconcile"], [])
+
+    def test_stale_bare_claim_is_listed_but_a_young_one_is_not(self):
+        # A run killed after claiming leaves claimed_at with no expiry.
+        # Older than one drain interval it is listed for reconciliation
+        # (never cleared blind: the broker may still have run it); a
+        # young claim is a drain still in flight and is not listed.
+        entry = self.add(self.write_draft("draft.md"))
+        stored = post_queue.load_queue(self.queue)
+        stored[0]["claimed_at"] = T0
+        stored[0]["claim_id"] = "dead-run"
+        post_queue.save_queue(self.queue, stored)
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake, now=T1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual([w["id"] for w in data["reconcile"]],
+                         [entry["id"]])
+        self.assertIsNone(data["reconcile"][0]["unknown_at"])
+        self.assertIn("claimed_at", self.entries()[0])
+        stored = post_queue.load_queue(self.queue)
+        stored[0]["claimed_at"] = T1
+        post_queue.save_queue(self.queue, stored)
+        fake = FakeDo([])
+        code, data, err = self.run_drain(fake, now=T1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data["reconcile"], [])
 
     def test_same_second_rival_claim_wins_and_no_do_call_is_made(self):
         # A second drain with a different lock file picks the same entry
