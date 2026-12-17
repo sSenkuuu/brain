@@ -12,6 +12,18 @@ class ScrubTest(unittest.TestCase):
         self.assertEqual(scrub("mail me at jane.doe@example.com please"),
                          "mail me at [address] please")
 
+    def test_a_bare_domain_url_is_taken_out_whole(self):
+        # No scheme and no www: the path and its token still go.
+        self.assertEqual(scrub("see example.com/reset?token=abc123 please"),
+                         "see [url] please")
+        self.assertEqual(scrub("open api.example.co.uk:8080/admin please"),
+                         "open [url] please")
+        # A file name or a version is not a bare domain.
+        self.assertEqual(scrub("a file named notes.md/today stays"),
+                         "a file named notes.md/today stays")
+        self.assertEqual(scrub("version 2.0/com stays"),
+                         "version 2.0/com stays")
+
     def test_an_ipv6_address_is_taken_out(self):
         self.assertEqual(scrub("my server is 2001:db8:85a3::8a2e:370:7334 ok"),
                          "my server is [host] ok")
