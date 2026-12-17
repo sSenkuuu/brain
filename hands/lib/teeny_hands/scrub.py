@@ -10,6 +10,16 @@ import re
 MAX_CHARS = 300
 
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
+#: A bare domain carrying a path, query or fragment is the same URL
+#: without its scheme (or its www): example.com/reset?token=... left
+#: the token standing, since only a scheme made _URL match and a
+#: short token is no key _KEYISH takes. The TLD list keeps a file
+#: name (notes.md/today) or a version (2.0/com) from reading as one.
+_BARE_URL = re.compile(
+    r"\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+"
+    r"(?:com|net|org|io|ai|co|dev|app|xyz|me|gg|sh|site|online|link|"
+    r"info|biz|tv|cc|to|us|uk|id|au|de|jp|in)(?::\d+)?[/?#]\S*",
+    re.IGNORECASE)
 _HOST = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
 #: An email is an address too; chan/reads already took these out locally,
 #: but every other scrub consumer (moltbook material, bin/health) left
@@ -34,6 +44,7 @@ _KEYISH = re.compile(r"\b(?:sk|pk|ghp|gho|github_pat|xox[a-z]?|AKIA)[-_A-Za-z0-9
 def scrub(text: str, max_chars: int = MAX_CHARS) -> str:
     line = " ".join(str(text).split())
     line = _URL.sub("[url]", line)
+    line = _BARE_URL.sub("[url]", line)
     line = _EMAIL.sub("[address]", line)
     line = _IPV6_QUAD.sub("[host]", line)
     line = _IPV6.sub("[host]", line)
