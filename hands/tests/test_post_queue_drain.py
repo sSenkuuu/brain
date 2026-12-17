@@ -262,7 +262,8 @@ class DrainTest(unittest.TestCase):
         code, data, err = self.run_drain(fake)
         self.assertEqual(code, 0, err)
         self.assertEqual(data, {"left": 0, "next_try": None, "ok": True,
-                                "paused": False, "refused": None, "sent": 0})
+                                "paused": False, "reconcile": [],
+                                "refused": None, "sent": 0})
         self.assertEqual(fake.calls, [])
 
     def test_second_drain_at_once_is_skipped_locked(self):
