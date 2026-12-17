@@ -44,8 +44,10 @@ Rules (issue #839):
   and records `carried` with reason `no-slot`, never a failed post. `voice`
   marks the entry
   needs-rewrite, which is never retried unchanged. `other` records the
-  refusal without moving the retry time. Three non-cap refusals park the
-  entry, whether it is `queued` or `waiting`.
+  refusal without moving the retry time. A timing refusal (`gap`, `cap` or
+  `x_paused`) is no defect in the draft and never counts toward parking;
+  three other refusals park the entry, whether it is `queued` or
+  `waiting`.
 - `sent` closes an entry and records `posted`.
 - `drain` sends at most one due entry per run (issue #1336): it reads its
   own pause file `state/home/work/x-pause.json` (only the drain writes it;
@@ -59,15 +61,27 @@ Rules (issue #839):
   and marks it `sent` on success. An entry whose staged text cannot be
   read is recorded as refused and backed off, and the drain moves on to
   the next due entry in the same run. An `x_paused` refusal leaves the
-  entry queued, records the refusal and writes the pause file; a `gap`,
-  `cap` (the hand's `daily_cap` and `links` rules) or `voice` refusal goes
-  to the existing `refused` handling. A guard hold (`held`, or a `rewrite`
-  refusal) parks the entry at once — a held text is never sent again — and
-  a refusal with no rule backs off 6 hours like `gap`, so neither is resent
-  at the next slot. An outcome that may have posted (a timeout, an
+  entry queued, records the refusal and writes the pause file; a `gap`
+  refusal sets the entry's `next_try` from the refusal body's `next_at`
+  (when the hand says the next slot opens; 6 hours when it carries none
+  usable) and, like `cap` and `x_paused`, never counts toward parking —
+  other posts keeping the gap open is no defect in the draft. A `cap`
+  (the hand's `daily_cap` and `links` rules) or `voice` refusal goes
+  to the existing `refused` handling. A guard hold (`held`, a
+  `judge_failed` hold included, or a `rewrite` refusal) parks the entry
+  at once — a held text is never sent again by the drain: the guard's
+  rescreen owns retrying a `judge_failed` hold and can publish the held
+  text itself, so the drain resending it later could post it twice. A
+  refusal with no rule backs off 6 hours, so it is not resent at the
+  next slot. An outcome that may have posted (a timeout, an
   unreadable or id-less answer) keeps the claim: the entry leaves
   automatic selection until it is reconciled with `sent` or `refused`,
-  so it is never resent blind. A `status: "error"` answer with no `result`
+  so it is never resent blind. Every drain run lists such entries —
+  unknown outcomes, and bare claims older than one drain interval (a
+  run killed after claiming) — under `reconcile` in its JSON line, so
+  the mind is told to reconcile them instead of the entry sitting
+  claimed with nothing pointing at it. A `status: "error"` answer with
+  no `result`
   is the broker client reporting it never reached a hand (the broker is
   not answering): nothing was sent, so the claim clears and the entry
   stays due. It takes the non-blocking lock
@@ -87,7 +101,7 @@ could not be written; an unreadable draft skipped for a later entry that
 posts still exits 0), 2 when the queue file cannot be read, or when the pause
 file was corrupt and was set aside as `.bad`. A `drain` run prints one JSON
 line: `{"ok": true, "sent": 0|1, "refused": <rule>|null, "paused": bool,
-"next_try": <epoch>|null, "left": <active entries>}`.
+"next_try": <epoch>|null, "left": <active entries>, "reconcile": [...]}`.
 """
 import contextlib
 import datetime
@@ -115,6 +129,12 @@ PAUSE_INTERVAL = 900.0
 #: tool run at BOX_TIMEOUT_SECS (240 by default, at most 270), so the drain
 #: must leave time to record the result after the call.
 DO_TIMEOUT = 180
+#: Seconds after which a bare `claimed_at` (no `unknown_at`) is stale: a
+#: live drain records its `do` result within DO_TIMEOUT plus the write, so
+#: a claim older than one drain interval belongs to a run that died after
+#: claiming. A stale claim is listed under `reconcile`, never cleared on
+#: its own: the broker may still have run the request.
+CLAIM_STALE = 900.0
 KINDS = ("release", "show", "news", "thought")
 RESULTS = ("posted", "carried", "expired", "refused")
 ACTIVE_STATUSES = ("queued", "waiting")
@@ -228,6 +248,11 @@ def _is_entry(row):
                 "claimed_at", "unknown_at", "claim_id"):
         if key in row and row[key] is not None and not isinstance(row[key], str):
             return False
+    if "hold_id" in row and row["hold_id"] is not None and not (
+            isinstance(row["hold_id"], str)
+            or (isinstance(row["hold_id"], int)
+                and not isinstance(row["hold_id"], bool))):
+        return False
     for key in ("priority", "refusal_count"):
         if key in row and (not isinstance(row[key], int)
                            or isinstance(row[key], bool)):
@@ -441,6 +466,33 @@ def refusal_next_try(result, at):
     if when is not None and when > now:
         return when, "refusal"
     return now + PAUSE_INTERVAL, "interval"
+
+
+def gap_retry_at(result, at):
+    """When a `gap` refusal says the next slot opens, as a datetime. The
+    hand's refusal body carries it in `next_at`
+    (posting_rules._too_soon: the last post plus the minimum gap). No
+    usable `next_at`, or one already past: the fixed 6-hour retry the
+    queue used before the drain read the body."""
+    raw = result.get("next_at") if isinstance(result, dict) else None
+    when = None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            when = datetime.datetime.fromtimestamp(
+                float(raw), tz=datetime.timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            when = None
+    elif isinstance(raw, str):
+        when = parse_time(raw)
+        if when is None:
+            try:
+                when = datetime.datetime.fromtimestamp(
+                    float(raw), tz=datetime.timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                when = None
+    if when is not None and when > at:
+        return when
+    return at + GAP_RETRY
 
 
 def read_ref_text(ref):
@@ -657,17 +709,21 @@ def cmd_next(flags, pos, at):
     return 0
 
 
-def _apply_refused(entry, reason, at):
+def _apply_refused(entry, reason, at, retry_at=None):
     """The queue change a refusal makes, without the load, save or print,
     so the drain can record a refusal it saw from the broker. `x_paused`
     records the refusal and moves nothing: the pause file, not the entry,
     says when to try again, and a credit pause is not a defect in the draft,
     so it does not count toward parking either (a `cap` refusal is already
-    exempt the same way). Raises OverflowError when the retry time is out
-    of range."""
-    retry_at = None
-    if reason in ("cap", "gap"):
-        retry_at = next_utc_day(at) if reason == "cap" else at + GAP_RETRY
+    exempt the same way, and so is `gap`: other posts keeping the minimum
+    gap open says nothing about this draft). A `gap` refusal the drain saw
+    carries the hand's own next-slot time in `retry_at`; without one the
+    retry is the fixed 6 hours. Raises OverflowError when the retry time
+    is out of range."""
+    if reason == "cap":
+        retry_at = next_utc_day(at)
+    elif reason == "gap" and retry_at is None:
+        retry_at = at + GAP_RETRY
     entry.setdefault("refusals", []).append({"reason": reason, "at": fmt_time(at)})
     entry["refusal_count"] = len(entry["refusals"])
     active = entry.get("status") in ACTIVE_STATUSES
@@ -685,9 +741,9 @@ def _apply_refused(entry, reason, at):
     entry.pop("claimed_at", None)
     entry.pop("unknown_at", None)
     entry.pop("claim_id", None)
-    non_cap = sum(1 for r in entry["refusals"]
-                  if r.get("reason") not in ("cap", "x_paused"))
-    if non_cap >= PARK_AFTER_REFUSALS and entry["status"] in ACTIVE_STATUSES:
+    parking = sum(1 for r in entry["refusals"]
+                  if r.get("reason") not in ("cap", "x_paused", "gap"))
+    if parking >= PARK_AFTER_REFUSALS and entry["status"] in ACTIVE_STATUSES:
         entry["status"] = "parked"
         entry["next_try"] = None
 
@@ -833,9 +889,37 @@ def _active_left(entries):
     return sum(1 for e in entries if e.get("status") in ACTIVE_STATUSES)
 
 
-def _drain_out(sent, refused, paused, next_try, left, skipped=None):
+def _reconcile_list(entries, at):
+    """Entries waiting on the mind to reconcile them: an outcome that may
+    have posted (`unknown_at`), or a bare claim older than CLAIM_STALE (a
+    run killed after claiming, before it could record anything). A young
+    bare claim is a drain still in flight and is not listed. Listing is
+    all the drain does with them: clearing one blind could resend a post
+    that went out, so `sent`/`refused` reconciliation stays the mind's."""
+    waiting = []
+    for e in entries:
+        unknown_at = e.get("unknown_at")
+        claimed_at = e.get("claimed_at")
+        if not unknown_at and not claimed_at:
+            continue
+        if not unknown_at:
+            claimed = parse_time(claimed_at)
+            if claimed is not None \
+                    and (at - claimed).total_seconds() <= CLAIM_STALE:
+                continue
+        waiting.append({"id": e.get("id"), "ref": e.get("ref"),
+                        "claimed_at": claimed_at,
+                        "unknown_at": unknown_at})
+    waiting.sort(key=lambda w: (w["unknown_at"] or w["claimed_at"] or "",
+                                w["id"] or ""))
+    return waiting
+
+
+def _drain_out(sent, refused, paused, next_try, left, entries, at,
+               skipped=None):
     out = {"ok": True, "sent": sent, "refused": refused, "paused": paused,
-           "next_try": next_try, "left": left}
+           "next_try": next_try, "left": left,
+           "reconcile": _reconcile_list(entries, at)}
     if skipped is not None:
         out["skipped"] = skipped
     print(json.dumps(out, sort_keys=True))
@@ -918,7 +1002,7 @@ def cmd_drain(flags, pos, at):
                 entries, _ = _pick_due(queue, at)
                 left = _active_left(entries)
             _drain_out(0, None, True, float(pause["next_try"]), left,
-                       skipped="x_paused")
+                       entries, at, skipped="x_paused")
             return 0
         # Pick the due entry, stepping over unreadable drafts: each is
         # recorded as an `other` refusal with a backoff (three park it), so
@@ -930,7 +1014,7 @@ def cmd_drain(flags, pos, at):
                 entries, entry = _pick_due(queue, at)
             if entry is None:
                 _drain_out(0, "other" if unreadable else None, False, None,
-                           _active_left(entries))
+                           _active_left(entries), entries, at)
                 return exit_corrupt or (1 if unreadable else 0)
             text = read_ref_text(entry["ref"])
             if text is None:
@@ -977,7 +1061,7 @@ def cmd_drain(flags, pos, at):
             entries, _ = _record_on_entry(
                 queue, entry["id"],
                 lambda live: live.__setitem__("unknown_at", fmt_time(at)))
-            _drain_out(0, None, False, None, _active_left(entries))
+            _drain_out(0, None, False, None, _active_left(entries), entries, at)
             return exit_corrupt or 1
         except OSError as exc:
             # The call never ran, so nothing was posted: clear the claim
@@ -985,7 +1069,7 @@ def cmd_drain(flags, pos, at):
             print(f"post-queue: cannot run $TEENY_CLI do: {exc}; "
                   f"{entry['id']} stays queued", file=sys.stderr)
             entries, _ = _record_on_entry(queue, entry["id"], _clear_claim)
-            _drain_out(0, None, False, None, _active_left(entries))
+            _drain_out(0, None, False, None, _active_left(entries), entries, at)
             return exit_corrupt or 1
         try:
             answer = json.loads(stdout)
@@ -998,7 +1082,7 @@ def cmd_drain(flags, pos, at):
             entries, _ = _record_on_entry(
                 queue, entry["id"],
                 lambda live: live.__setitem__("unknown_at", fmt_time(at)))
-            _drain_out(0, None, False, None, _active_left(entries))
+            _drain_out(0, None, False, None, _active_left(entries), entries, at)
             return exit_corrupt or 1
         status = answer.get("status")
         result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
@@ -1016,7 +1100,7 @@ def cmd_drain(flags, pos, at):
             ok = write_pause(pfile, {"paused": False, "next_try": None,
                                      "seen_at": now, "rule": None,
                                      "source": None})
-            _drain_out(1, None, False, None, left)
+            _drain_out(1, None, False, None, left, entries, at)
             if not ok:
                 return 1
             return exit_corrupt
@@ -1027,7 +1111,7 @@ def cmd_drain(flags, pos, at):
                   "studio pitch, not a post; backing it off", file=sys.stderr)
             entries, _ = _record_on_entry(
                 queue, entry["id"], lambda live: _back_off(live, at))
-            _drain_out(0, "studio_pitch", False, None, _active_left(entries))
+            _drain_out(0, "studio_pitch", False, None, _active_left(entries), entries, at)
             return exit_corrupt
         if status == "ok" and result.get("dry_run"):
             # Nothing was posted and the entry is not at fault, but
@@ -1037,7 +1121,7 @@ def cmd_drain(flags, pos, at):
                   f"posted and {entry['id']} is backed off", file=sys.stderr)
             entries, _ = _record_on_entry(
                 queue, entry["id"], lambda live: _back_off(live, at))
-            _drain_out(0, None, False, None, _active_left(entries))
+            _drain_out(0, None, False, None, _active_left(entries), entries, at)
             return exit_corrupt or 1
         if status == "refused":
             rule = result.get("rule")
@@ -1052,7 +1136,7 @@ def cmd_drain(flags, pos, at):
                     else:
                         _clear_claim(live)
                 entries, _ = _record_on_entry(queue, entry["id"], record_pause)
-                _drain_out(0, "x_paused", True, next_try, _active_left(entries))
+                _drain_out(0, "x_paused", True, next_try, _active_left(entries), entries, at)
                 if not ok:
                     return 1
                 return exit_corrupt
@@ -1061,33 +1145,48 @@ def cmd_drain(flags, pos, at):
             # `links` is also a not-today refusal: both take the `cap`
             # path and retry at the next UTC day instead of parking after
             # three 15-minute retries. A quote's gap is `quote_gap`, never
-            # this verb's. A guard hold arrives with no rule
-            # (`{"refused": "held", "hold_id": ...}`): a hold the judge
-            # read is never sent again, so it parks at once instead of
-            # being resent at the next two slots (a new hold row and judge
-            # call each time, and a double post if the holds are later
-            # released); a `judge_failed` hold only means the judge could
-            # not judge, so it backs off like `gap`. A `rewrite` refusal
+            # this verb's. A `gap` refusal carries the next slot in
+            # `next_at` (posting_rules._too_soon), so the entry waits
+            # until then instead of a fixed 6 hours, and gap refusals
+            # never park it: the beat and the mind post originals too, so
+            # a due entry collects them for timing alone. A guard hold
+            # arrives with no rule (`{"refused": "held", "hold_id": ...}`):
+            # a held text is never sent again by the drain, so it parks at
+            # once instead of being resent at the next two slots (a new
+            # hold row and judge call each time, and a double post if the
+            # holds are later released). A `judge_failed` hold parks the
+            # same way: the guard's rescreen already owns retrying it (it
+            # re-judges the held text and can publish it itself), so a
+            # drain back-off would leave two senders for one text and the
+            # later one would post it again. The hold id is kept on the
+            # entry so the mind can find the hold. A `rewrite` refusal
             # likewise parks at once. Any other refusal with no rule backs
-            # off like `gap`; anything else the hand refused with a rule
+            # off 6 hours; anything else the hand refused with a rule
             # (length, ...) is recorded as `other`.
             held = result.get("refused") == "held"
-            park_now = (held and not result.get("judge_failed")) \
-                or bool(result.get("rewrite"))
-            back_off = (held and bool(result.get("judge_failed"))) \
-                or (not rule and not held and not result.get("rewrite"))
+            park_now = held or bool(result.get("rewrite"))
+            back_off = not rule and not held and not result.get("rewrite")
             reason = {"gap": "gap", "daily_cap": "cap", "links": "cap",
                       "voice": "voice"}.get(rule, "other")
+            retry_at = gap_retry_at(result, at) if reason == "gap" else None
+            hold_id = result.get("hold_id")
+            if not (isinstance(hold_id, str)
+                    or (isinstance(hold_id, int)
+                        and not isinstance(hold_id, bool))):
+                hold_id = None
             overflow = []
             def refuse(live, reason=reason, at=at, park_now=park_now,
-                       back_off=back_off):
+                       back_off=back_off, retry_at=retry_at,
+                       hold_id=hold_id):
                 if live.get("status") in ACTIVE_STATUSES:
                     try:
-                        _apply_refused(live, reason, at)
+                        _apply_refused(live, reason, at, retry_at)
                     except OverflowError:
                         overflow.append(True)
                         _clear_claim(live)
                         return
+                    if hold_id is not None:
+                        live["hold_id"] = hold_id
                     if live.get("status") in ACTIVE_STATUSES:
                         if park_now:
                             live["status"] = "parked"
@@ -1102,7 +1201,9 @@ def cmd_drain(flags, pos, at):
                       f"of range; {entry['id']} stays queued",
                       file=sys.stderr)
                 return exit_corrupt or 1
-            _drain_out(0, reason, False, None, _active_left(entries))
+            _drain_out(0, reason, False,
+                       retry_at.timestamp() if retry_at is not None else None,
+                       _active_left(entries), entries, at)
             return exit_corrupt
         if status == "error" and "result" not in answer:
             # The broker client itself answered, with no hand result: it
@@ -1115,7 +1216,7 @@ def cmd_drain(flags, pos, at):
                   f"({answer.get('error')!r}); {entry['id']} stays queued",
                   file=sys.stderr)
             entries, _ = _record_on_entry(queue, entry["id"], _clear_claim)
-            _drain_out(0, None, False, None, _active_left(entries))
+            _drain_out(0, None, False, None, _active_left(entries), entries, at)
             return exit_corrupt or 1
         # An error with a hand result, or an ok answer with no post id and
         # no refusal body: the post may have gone out (the hand raises
@@ -1129,7 +1230,7 @@ def cmd_drain(flags, pos, at):
         entries, _ = _record_on_entry(
             queue, entry["id"],
             lambda live: live.__setitem__("unknown_at", fmt_time(at)))
-        _drain_out(0, None, False, None, _active_left(entries))
+        _drain_out(0, None, False, None, _active_left(entries), entries, at)
         return exit_corrupt or 1
 
 
