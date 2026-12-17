@@ -35,13 +35,15 @@ shell and the tests.
   expired, and its ready and retry times have passed. Releases come first,
   then entries expiring within 24 hours (soonest first), then age; priority
   breaks ties. Parked and needs-rewrite entries are never returned.
-- `refused` records a refusal. `gap` retries in 6 hours. `cap` changes the
+- `refused` records a refusal. `gap` retries in 6 hours (the drain uses
+  the refusal body's `next_at` instead, below). `cap` changes the
   entry to `waiting`, retries at the next UTC midnight and records `carried` with reason
   `no-slot`: a full day never marks the post failed. `voice` marks the
   entry needs-rewrite, never retried unchanged; `other` records the refusal
   without moving the retry time. `x_paused` records the refusal and moves
-  nothing: the pause file says when to try again, and it does not count
-  toward parking. Three non-cap refusals park the entry, `queued` or `waiting`.
+  nothing: the pause file says when to try again. A timing refusal
+  (`gap`, `cap` or `x_paused`) is no defect in the draft and never counts
+  toward parking; three other refusals park the entry, `queued` or `waiting`.
 - `next` and `add` mark an active entry whose expiry has passed `expired`,
   so its reference can be queued again — unless the entry is claimed or
   its post outcome is unknown, in which case the reference stays reserved
@@ -81,26 +83,38 @@ shell and the tests.
   records the refusal, and writes the pause file as paused, with
   `next_try` from the refusal
   body's `next_at` time (what the hand's `writes_paused()` returns) or
-  now + 900 seconds when the body carries none usable. On a `gap`, `cap`
-  or `voice` refusal it hands off to the existing `refused` handling and
-  leaves the pause file unchanged; the hand's `daily_cap` and `links`
+  now + 900 seconds when the body carries none usable. On a `gap`
+  refusal it sets the entry's `next_try` from the refusal body's
+  `next_at` (when the hand says the next slot opens; 6 hours when the
+  body carries none usable) and leaves the pause file unchanged; gap
+  refusals never park an entry, since other posts keeping the gap open
+  says nothing about the draft. On a `cap` or `voice` refusal it hands
+  off to the existing `refused` handling and leaves the pause file
+  unchanged; the hand's `daily_cap` and `links`
   rules both take the `cap` path (retry at the next UTC day), since both
-  only mean "not today". A guard hold (`held`, or a `rewrite` refusal)
-  parks the entry at once — a held text is never sent again — while a
-  `judge_failed` hold and any other refusal with no rule back off 6 hours
-  like `gap`. A `dry_run` answer or a studio pitch backs the
+  only mean "not today". A guard hold (`held`, a `judge_failed` hold
+  included, or a `rewrite` refusal)
+  parks the entry at once — a held text is never sent again by the
+  drain, because the guard's rescreen owns retrying a `judge_failed`
+  hold and can publish the held text itself — while any other refusal
+  with no rule backs off 6 hours. The hold id is kept on the entry. A `dry_run` answer or a studio pitch backs the
   entry off 6 hours without a refusal. An outcome that may have posted —
   a timeout, an unreadable answer, an error with a hand result or ok
   answer with no post id and no refusal body — keeps the claim and stamps
   `unknown_at`: the entry leaves automatic selection (`next` and later
   drains skip it) until it is reconciled, with `sent <id>` when the post
   went out or `refused <id> other` when it provably did not, so it is
-  never resent blind. A `do` call that could not run at all, and a
+  never resent blind. Every drain run lists unknown outcomes, and bare
+  claims older than one drain interval (a run killed after claiming),
+  under `reconcile` in its JSON line, so the mind is told to reconcile
+  them; a stale claim is listed, never cleared on its own. A `do` call
+  that could not run at all, and a
   `status: "error"` answer with no `result` (the broker client never
   reached a hand: the broker is not answering), clear the claim: nothing
   was posted, and the entry stays due for the next slot.
   It prints one JSON line (`sent`, the refusal rule or null, `paused`,
-  `next_try` as an epoch, `left` active entries). Exit 1 when the `do`
+  `next_try` as an epoch, `left` active entries, `reconcile` entries
+  waiting on the mind). Exit 1 when the `do`
   call failed with no refusal body, every due staged post was unreadable,
   or the pause file could not be written (the queue result is still
   recorded; an unreadable draft skipped for a later entry that posts
