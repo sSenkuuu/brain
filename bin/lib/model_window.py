@@ -109,7 +109,7 @@ def merged(registry: list[Any], windows: dict[str, int], provider: str = "local-
     out = [dict(e) if isinstance(e, dict) else e for e in registry]
     for model, window in windows.items():
         for entry in out:
-            if isinstance(entry.get("id"), str) and entry["id"].strip() == model:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip() == model:
                 entry["context_window"] = window
                 break
         else:
