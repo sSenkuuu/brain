@@ -32,7 +32,12 @@ async function readBody(request) {
     if (done) break
     total += value.byteLength
     if (total > MAX_BODY) {
-      await reader.cancel()
+      try {
+        await reader.cancel()
+      } catch {
+        // A reader that will not cancel cleanly does not change my answer:
+        // the delivery is already past my cap, so I still refuse it.
+      }
       return null
     }
     chunks.push(value)
