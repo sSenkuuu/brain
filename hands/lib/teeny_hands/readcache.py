@@ -53,18 +53,28 @@ class ReadCache:
             finally:
                 conn.close()
             return _MISS if row is None else json.loads(row[0])
-        except (sqlite3.Error, ValueError) as exc:
+        except (sqlite3.Error, ValueError, RecursionError) as exc:
             self._warn(f"cache unreadable ({type(exc).__name__}); asking the service")
             return _MISS
 
     def _write(self, key: str, kind: str, value: Any) -> None:
+        # Writing the answer down is the cache's business, never the
+        # read's: a value JSON cannot hold (a set, a value nested past
+        # the encoder's recursion) or a kind with no TTL is simply not
+        # kept, and the fetched answer still goes back to the caller.
+        try:
+            payload = json.dumps(value, ensure_ascii=False)
+            expires = hand.now() + self.ttl[kind]
+        except (TypeError, ValueError, RecursionError, KeyError) as exc:
+            self._warn(f"could not cache ({type(exc).__name__})")
+            return
         try:
             conn = hand.open_db(self.schema)
             try:
                 at = hand.now()
                 conn.execute(
                     f"INSERT OR REPLACE INTO {self.table} (key, kind, value, expires_at) VALUES (?, ?, ?, ?)",
-                    (key, kind, json.dumps(value, ensure_ascii=False), at + self.ttl[kind]),
+                    (key, kind, payload, expires),
                 )
                 conn.execute(f"DELETE FROM {self.table} WHERE expires_at <= ?", (at,))
             finally:
